@@ -1,0 +1,19 @@
+# 构建产物与安装包
+/target/
+/dist/
+
+# 测试产物（测试视频、截图、临时配置目录）
+/testdata/
+
+# 本机 crate 镜像配置（不影响源码）
+/.cargo/
+
+# 日志与杂项
+**/*.log
+*.pdb
+Thumbs.db
+.DS_Store
+
+# Python 缓存
+__pycache__/
+*.pyc

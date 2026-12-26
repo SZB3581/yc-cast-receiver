@@ -1,0 +1,247 @@
+#![windows_subsystem = "windows"]
+
+mod autostart;
+mod config;
+mod controller;
+mod events;
+mod identity;
+mod logging;
+mod player_worker;
+mod ssdp;
+mod ui_paint;
+mod upnp;
+mod util;
+mod win_ui;
+
+use crate::config::{config_path_in, log_dir_in, Config};
+use crate::controller::Controller;
+use crate::events::EventManager;
+use crate::ssdp::SsdpService;
+use crate::util::{APP_NAME, APP_VERSION, DEVICE_NAME};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+use windows_sys::Win32::Foundation::{GetLastError, ERROR_ALREADY_EXISTS};
+use windows_sys::Win32::System::Threading::CreateMutexW;
+use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, MessageBoxW, PostMessageW, SetProcessDPIAware, MB_ICONERROR, MB_OK, SW_SHOW};
+
+#[derive(Default)]
+struct Args {
+    show: bool,
+    first_run: bool,
+    no_autostart: bool,
+    config_dir: Option<PathBuf>,
+    http_port: Option<u16>,
+    worker: bool,
+    hwnd: isize,
+    vlc_dir: Option<PathBuf>,
+    caching_ms: u32,
+    hardware_decode: bool,
+    version: bool,
+}
+
+fn parse_args() -> Args {
+    let mut a = Args { caching_ms: 1200, hardware_decode: true, ..Default::default() };
+    let raw: Vec<String> = std::env::args().skip(1).collect();
+    let mut i = 0;
+    while i < raw.len() {
+        match raw[i].as_str() {
+            "--show" => a.show = true,
+            "--first-run" => a.first_run = true,
+            "--no-autostart" | "--autostart" => a.no_autostart = true,
+            "--config-dir" => {
+                if i + 1 < raw.len() {
+                    a.config_dir = Some(PathBuf::from(&raw[i + 1]));
+                    i += 1;
+                }
+            }
+            "--port" | "--http-port" => {
+                if i + 1 < raw.len() {
+                    a.http_port = raw[i + 1].parse().ok();
+                    i += 1;
+                }
+            }
+            "--player-worker" => a.worker = true,
+            "--hwnd" => {
+                if i + 1 < raw.len() {
+                    a.hwnd = raw[i + 1].parse().unwrap_or(0);
+                    i += 1;
+                }
+            }
+            "--vlc-dir" => {
+                if i + 1 < raw.len() {
+                    a.vlc_dir = Some(PathBuf::from(&raw[i + 1]));
+                    i += 1;
+                }
+            }
+            "--caching-ms" => {
+                if i + 1 < raw.len() {
+                    a.caching_ms = raw[i + 1].parse().unwrap_or(1200);
+                    i += 1;
+                }
+            }
+            "--hardware-decode" => {
+                if i + 1 < raw.len() {
+                    a.hardware_decode = raw[i + 1] != "0";
+                    i += 1;
+                }
+            }
+            "--version" => a.version = true,
+            "--help" | "-h" => {}
+            _ => {}
+        }
+        i += 1;
+    }
+    a
+}
+
+fn main() {
+    let args = parse_args();
+    if args.version {
+        return;
+    }
+    if args.worker {
+        let exe = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("YCCastReceiver.exe"));
+        let vlc_dir = args
+            .vlc_dir
+            .unwrap_or_else(|| controller::resolve_vlc_dir(&exe));
+        let code = player_worker::worker_main(player_worker::WorkerOptions {
+            hwnd: args.hwnd,
+            vlc_dir,
+            caching_ms: args.caching_ms,
+            hardware_decode: args.hardware_decode,
+        });
+        std::process::exit(code);
+    }
+    unsafe {
+        let _ = SetProcessDPIAware();
+    }
+    if let Err(e) = run_app(args) {
+        crate::logging::error(&format!("启动失败：{}", e));
+        let text = win_ui::wide(&format!("{} 启动失败：\n{}\n\n可查看日志或重新安装本软件。", APP_NAME, e));
+        let cap = win_ui::wide(APP_NAME);
+        unsafe {
+            MessageBoxW(std::ptr::null_mut(), text.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONERROR);
+        }
+        std::process::exit(1);
+    }
+}
+
+fn run_app(args: Args) -> Result<(), String> {
+    let data_dir = args.config_dir.clone().unwrap_or_else(config::default_data_dir);
+    fs::create_dir_all(&data_dir).map_err(|e| format!("无法创建数据目录 {}：{}", data_dir.display(), e))?;
+    logging::init(&log_dir_in(&data_dir));
+
+    // 单实例：重复启动时唤起已运行实例的主界面（开机自启参数下静默退出）。
+    let mutex_name = win_ui::wide("Local\\YCCastReceiver_SingleInstance_v1");
+    let mutex = unsafe { CreateMutexW(std::ptr::null_mut(), 1, mutex_name.as_ptr()) };
+    if !mutex.is_null() {
+        let already = unsafe { GetLastError() } == ERROR_ALREADY_EXISTS;
+        if already {
+            if !args.no_autostart {
+                let cls = win_ui::wide(win_ui::MAIN_CLASS);
+                let hwnd = unsafe { FindWindowW(cls.as_ptr(), std::ptr::null()) };
+                if !hwnd.is_null() {
+                    unsafe {
+                        PostMessageW(hwnd, crate::controller::WM_APP_SHOW, 0, 0);
+                    }
+                }
+            }
+            return Ok(());
+        }
+    }
+
+    let config_path = config_path_in(&data_dir);
+    let (mut cfg, created) = Config::load_or_create(&config_path);
+    if let Some(p) = args.http_port {
+        if p >= 1024 {
+            cfg.http_port = p;
+        }
+    }
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("YCCastReceiver.exe"));
+
+    // 自启同步：仅操作当前用户 HKCU Run；测试可用 --no-autostart 隔离。
+    if !args.no_autostart {
+        if let Err(e) = autostart::apply(cfg.auto_start, &exe_path) {
+            crate::log_warn!("同步开机自启注册表项失败：{}", e);
+        }
+    }
+
+    let uuid = identity::load_or_create_uuid(&data_dir.join("identity.txt"));
+    let (listener, actual_port) = upnp::bind_http(cfg.http_port)
+        .map_err(|e| format!("HTTP 端口绑定失败（起始端口 {}）：{}", cfg.http_port, e))?;
+    if actual_port != cfg.http_port {
+        crate::log_warn!("端口 {} 不可用，已改用 {}；请在防火墙中放行本程序", cfg.http_port, actual_port);
+    }
+    let events = Arc::new(EventManager::new());
+    let ctrl = Controller::new(cfg.clone(), uuid.clone(), actual_port, data_dir.clone(), config_path.clone(), events);
+    controller::register_controller(&ctrl);
+    let local_ip = ssdp::primary_ipv4().map(|ip| ip.to_string()).unwrap_or_default();
+    // 仅 --first-run（安装完成后首次启动）或旧配置损坏重建时显示一次性就绪气泡。
+    let first_run = args.first_run || created;
+    let rt = win_ui::Runtime::new(ctrl.clone(), data_dir.clone(), args.show, first_run, local_ip);
+
+    crate::log_info!(
+        "{} v{} 启动；设备名固定为「{}」；数据目录={}；端口={}；参数 show={} first_run={} no_autostart={}",
+        APP_NAME,
+        APP_VERSION,
+        DEVICE_NAME,
+        data_dir.display(),
+        actual_port,
+        args.show,
+        args.first_run,
+        args.no_autostart
+    );
+    crate::log_info!(
+        "配置：自动重连={} 最大次数={} 首帧超时={}s 卡顿超时={}s 缓存={}ms 硬解={} 自启={}",
+        cfg.reconnect_enabled,
+        cfg.reconnect_max_attempts,
+        cfg.media_open_timeout_secs,
+        cfg.stall_timeout_secs,
+        cfg.network_caching_ms,
+        cfg.hardware_decode,
+        cfg.auto_start
+    );
+
+    let ssdp_holder: Arc<Mutex<Option<SsdpService>>> = Arc::new(Mutex::new(None));
+    let holder = ssdp_holder.clone();
+    let ctrl_hook = ctrl.clone();
+    let uuid_hook = uuid.clone();
+    let advertise = cfg.advertise_interval_secs;
+    let on_ready = move || {
+        // HTTP 服务
+        let http_ctrl = ctrl_hook.clone();
+        let http_uuid = uuid_hook.clone();
+        thread::Builder::new()
+            .name("upnp-http-accept".into())
+            .spawn(move || upnp::serve(listener, http_ctrl, http_uuid))
+            .ok();
+        // SSDP 发现
+        let s = SsdpService::start(actual_port, uuid_hook.clone(), advertise);
+        *holder.lock().unwrap() = Some(s);
+        // 看门狗：每 250ms 检查首帧超时/播放卡死/待执行重连
+        let wd = ctrl_hook.clone();
+        thread::Builder::new()
+            .name("watchdog".into())
+            .spawn(move || {
+                while !wd.shutdown.load(std::sync::atomic::Ordering::SeqCst) {
+                    wd.watchdog_tick();
+                    thread::sleep(Duration::from_millis(250));
+                }
+            })
+            .ok();
+        crate::log_info!("服务已启动，等待手机发现设备「{}」", DEVICE_NAME);
+    };
+
+    let result = win_ui::run(rt.clone(), on_ready);
+    // 退出清理：停播、发送 SSDP byebye、释放托盘。
+    ctrl.shutdown();
+    if let Some(s) = ssdp_holder.lock().unwrap().take() {
+        drop(s);
+    }
+    crate::log_info!("程序退出");
+    let _ = exe_path;
+    result
+}
