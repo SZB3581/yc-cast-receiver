@@ -254,10 +254,12 @@ pub fn worker_main(opt: WorkerOptions) -> i32 {
 
     let mut current_volume = 80i32;
     let mut current_mute = false;
+    let mut requested_quit = false;
     let stdin = io::stdin();
     for line in stdin.lock().lines() {
         let line = match line {
             Ok(l) => l,
+            // 主进程已退出（stdin 管道断开）：立即结束进程，避免留下孤儿 libVLC 窗口/音频占用。
             Err(_) => break,
         };
         let cmd: Value = match serde_json::from_str(&line) {
@@ -339,9 +341,16 @@ pub fn worker_main(opt: WorkerOptions) -> i32 {
                     (api.audio_set_mute)(mp, if current_mute { 1 } else { 0 });
                 }
             }
-            "quit" => break,
+            "quit" => {
+                requested_quit = true;
+                break;
+            }
             _ => {}
         }
+    }
+    if !requested_quit {
+        // 未收到优雅退出命令（主进程消失/管道断开）：不做可能阻塞的 libVLC 清理，直接退出由系统回收。
+        std::process::exit(0);
     }
     // 退出前尽量优雅释放，避免残留音频设备句柄；超时由主进程兜底终止。
     unsafe {

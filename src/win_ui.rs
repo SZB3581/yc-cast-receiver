@@ -86,6 +86,7 @@ pub struct Ui {
     pub hide_balloon_shown: bool,
     pub video_shown: bool,
     pub dpi_scale: f32,
+    pub last_render_needed: bool,
 }
 
 // 仅主线程访问；Mutex 用于从全局安全取得。
@@ -140,6 +141,7 @@ impl Runtime {
                 hide_balloon_shown: false,
                 video_shown: false,
                 dpi_scale: scale,
+                last_render_needed: false,
             }),
             data_dir,
             exe_path,
@@ -638,6 +640,14 @@ unsafe fn update_fs_controls_locked(hwnd: HWND, ui: &mut Ui) {
     }
 }
 
+/// 清空拖动状态。调用方仍持有 UI 锁时，释放鼠标捕获会同步触发 WM_CAPTURECHANGED，
+/// 因此必须先清字段再 ReleaseCapture，且 WM_CAPTURECHANGED 自身只能用 try_lock。
+fn cancel_drag_locked(ui: &mut Ui) {
+    ui.drag = None;
+    ui.drag_progress_ms = None;
+    ui.drag_volume = None;
+}
+
 /// 进入真全屏：画面窗口占满整个显示器；默认隐藏底部控制栏，仅显示播放画面。
 unsafe fn enter_fullscreen_locked(hwnd: HWND, ui: &mut Ui, allow_hidden: bool) {
     if ui.fullscreen || (!allow_hidden && !ui.user_visible) {
@@ -672,10 +682,8 @@ unsafe fn enter_fullscreen_locked(hwnd: HWND, ui: &mut Ui, allow_hidden: bool) {
         SWP_FRAMECHANGED | SWP_SHOWWINDOW,
     );
     if ui.drag.is_some() {
+        cancel_drag_locked(ui);
         ReleaseCapture();
-        ui.drag = None;
-        ui.drag_progress_ms = None;
-        ui.drag_volume = None;
     }
     ui.fullscreen = true;
     ui.user_visible = true;
@@ -701,10 +709,8 @@ unsafe fn leave_fullscreen_state_locked(hwnd: HWND, ui: &mut Ui) {
     ui.fs_from_hidden = false;
     ui.hover = HitId::None;
     if ui.drag.is_some() {
+        cancel_drag_locked(ui);
         ReleaseCapture();
-        ui.drag = None;
-        ui.drag_progress_ms = None;
-        ui.drag_volume = None;
     }
     let ov = overlay_hwnd();
     if !ov.is_null() && ui.overlay_shown {
@@ -745,7 +751,7 @@ unsafe fn exit_fullscreen_locked(hwnd: HWND, ui: &mut Ui) {
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
-/// 退出全屏并回到后台隐藏态（原先进全屏前窗口并未显示时使用）。
+/// 退出全屏并回到后台隐藏态（原先隐藏运行，或播放结束/停止后自动收起时使用）。
 unsafe fn exit_fullscreen_hidden_locked(hwnd: HWND, ui: &mut Ui) {
     if !ui.fullscreen {
         return;
@@ -755,6 +761,32 @@ unsafe fn exit_fullscreen_hidden_locked(hwnd: HWND, ui: &mut Ui) {
     ui.ghost = false;
     ShowWindow(hwnd, SW_HIDE);
     ui.last_sig.clear();
+}
+
+/// 播放结束/关闭播放后自动收起：退出全屏与置顶、隐藏控制栏与视频宿主窗口，
+/// 把主窗口完全隐藏回托盘待机，不保留黑色画面或空窗口，也不抢占其它程序焦点。
+unsafe fn collapse_to_tray_locked(hwnd: HWND, ui: &mut Ui) {
+    if ui.fullscreen {
+        leave_fullscreen_state_locked(hwnd, ui);
+    }
+    cancel_drag_locked(ui);
+    ui.user_visible = false;
+    ui.ghost = false;
+    ui.fs_controls_visible = false;
+    ui.hover = HitId::None;
+    let ov = overlay_hwnd();
+    if !ov.is_null() && ui.overlay_shown {
+        ShowWindow(ov, SW_HIDE);
+        ui.overlay_shown = false;
+    }
+    let host = video_hwnd();
+    if !host.is_null() && ui.video_shown {
+        ShowWindow(host, SW_HIDE);
+        ui.video_shown = false;
+    }
+    ShowWindow(hwnd, SW_HIDE);
+    ui.last_sig.clear();
+    ui.overlay_sig.clear();
 }
 
 unsafe fn toggle_fullscreen_locked(hwnd: HWND, ui: &mut Ui) {
@@ -769,16 +801,31 @@ unsafe fn toggle_fullscreen_locked(hwnd: HWND, ui: &mut Ui) {
 }
 
 unsafe fn hide_ui_to_tray_locked(hwnd: HWND, ui: &mut Ui, rt: &Arc<Runtime>) {
+    // 关闭按钮只隐藏到托盘：若正全屏，直接恢复普通窗口样式/位置后转入离屏待命，
+    // 不再经过“显示普通窗口 + 抢焦点”的路径，避免闪烁、黑框与焦点干扰。
     if ui.fullscreen {
-        exit_fullscreen_locked(hwnd, ui);
+        leave_fullscreen_state_locked(hwnd, ui);
     }
+    cancel_drag_locked(ui);
     ui.user_visible = false;
     let snap = rt.ctrl.snapshot();
     if snap.render_needed {
         ghost_show_locked(hwnd, ui);
     } else {
+        let ov = overlay_hwnd();
+        if !ov.is_null() && ui.overlay_shown {
+            ShowWindow(ov, SW_HIDE);
+            ui.overlay_shown = false;
+        }
+        let host = video_hwnd();
+        if !host.is_null() && ui.video_shown {
+            ShowWindow(host, SW_HIDE);
+            ui.video_shown = false;
+        }
         ShowWindow(hwnd, SW_HIDE);
         ui.ghost = false;
+        ui.last_sig.clear();
+        ui.overlay_sig.clear();
     }
     if !ui.hide_balloon_shown {
         ui.hide_balloon_shown = true;
@@ -931,8 +978,11 @@ unsafe fn open_path(path: &Path) {
 pub unsafe fn apply_command(hwnd: HWND, rt: &Arc<Runtime>, cmd: u32) {
     match cmd {
         100 => {
-            let mut ui = rt.ui.lock().unwrap();
-            show_ui_locked(hwnd, &mut ui, rt);
+            {
+                let mut ui = rt.ui.lock().unwrap();
+                show_ui_locked(hwnd, &mut ui, rt);
+            }
+            // 必须在上面的 UI 锁释放后再 tick，避免同线程重复加锁死锁。
             tick(hwnd, rt);
         }
         102 => {
@@ -999,6 +1049,8 @@ pub unsafe fn tick(hwnd: HWND, rt: &Arc<Runtime>) {
     let ctrl = &rt.ctrl;
     let snap = ctrl.snapshot();
     let mut ui = rt.ui.lock().unwrap();
+    let was_render = ui.last_render_needed;
+    ui.last_render_needed = snap.render_needed;
     // 收到播放任务并开始播放（进入渲染阶段）时自动进入真全屏；用户手动退出后本次播放不再自动进入。
     if !snap.render_needed {
         ui.fs_auto_done = false;
@@ -1008,12 +1060,20 @@ pub unsafe fn tick(hwnd: HWND, rt: &Arc<Runtime>) {
             enter_fullscreen_locked(hwnd, &mut ui, true);
         }
     }
+    // 播放结束或用户停止/关闭播放：无论之前是隐藏运行还是开着窗口，都直接收起回托盘待机，
+    // 不留下全屏黑屏、普通窗口黑框或离屏幽灵窗口。
+    let auto_ended = was_render && !snap.render_needed && matches!(snap.phase, Phase::Idle | Phase::Ended);
     if ui.fullscreen && !snap.render_needed {
-        // 播放结束/出错时自动退出全屏：原先隐藏运行的回到后台，原先显示窗口的露出提示页。
-        if ui.fs_from_hidden {
+        if auto_ended || ui.fs_from_hidden {
             exit_fullscreen_hidden_locked(hwnd, &mut ui);
         } else {
+            // 仅“播放失败”且用户原本开着窗口时保留错误提示页。
             exit_fullscreen_locked(hwnd, &mut ui);
+        }
+    }
+    if auto_ended && !ui.fullscreen {
+        if ui.user_visible || ui.ghost || ui.video_shown || ui.overlay_shown || IsWindowVisible(hwnd) != 0 {
+            collapse_to_tray_locked(hwnd, &mut ui);
         }
     }
     if ui.fullscreen {
@@ -1181,19 +1241,33 @@ unsafe fn handle_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
 }
 
 unsafe fn on_lbutton_up(hwnd: HWND, rt: &Arc<Runtime>) {
-    let mut ui = rt.ui.lock().unwrap();
-    if let Some(kind) = ui.drag.take() {
+    // 先在锁内取出拖动结果，释放 UI 锁后再 ReleaseCapture：
+    // ReleaseCapture 会同步派发 WM_CAPTURECHANGED，持锁调用会自锁死界面。
+    let finished = {
+        let mut ui = rt.ui.lock().unwrap();
+        match ui.drag.take() {
+            Some(DragKind::Progress) => {
+                let ms = ui.drag_progress_ms.take();
+                let _ = ui.drag_volume.take();
+                Some((DragKind::Progress, ms))
+            }
+            Some(DragKind::Volume) => {
+                let _ = ui.drag_progress_ms.take();
+                let _ = ui.drag_volume.take();
+                Some((DragKind::Volume, None))
+            }
+            None => None,
+        }
+    };
+    if let Some((kind, ms)) = finished {
         ReleaseCapture();
         match kind {
             DragKind::Progress => {
-                if let Some(ms) = ui.drag_progress_ms.take() {
-                    drop(ui);
+                if let Some(ms) = ms {
                     rt.ctrl.ui_seek_to(ms);
                 }
             }
             DragKind::Volume => {
-                let _ = ui.drag_volume.take();
-                drop(ui);
                 rt.ctrl.ui_commit_volume();
             }
         }
@@ -1270,10 +1344,11 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_CAPTURECHANGED => {
-            let mut ui = rt.ui.lock().unwrap();
-            ui.drag = None;
-            ui.drag_progress_ms = None;
-            ui.drag_volume = None;
+            // ReleaseCapture 可能在持锁路径中被同步触发；此时本线程已持有 UI 锁，
+            // 用 try_lock 跳过即可（调用方在释放捕获前已清空拖动字段）。
+            if let Ok(mut ui) = rt.ui.try_lock() {
+                cancel_drag_locked(&mut ui);
+            }
             0
         }
         WM_KEYDOWN => {
@@ -1341,6 +1416,9 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             {
                 let mut ui = rt.ui.lock().unwrap();
                 let snap = rt.ctrl.snapshot();
+                if snap.render_needed {
+                    ui.last_render_needed = true;
+                }
                 if snap.render_needed && !ui.fs_auto_done {
                     ui.fs_auto_done = true;
                     if !ui.fullscreen {

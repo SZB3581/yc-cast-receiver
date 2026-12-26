@@ -7,7 +7,10 @@ use crate::util::{
 };
 use serde_json::{json, Value};
 use std::collections::HashMap;
+use std::ffi::c_void;
 use std::io::{BufRead, BufReader, Write};
+use std::mem::size_of;
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
@@ -15,6 +18,11 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{CloseHandle, HANDLE};
+use windows_sys::Win32::System::JobObjects::{
+    AssignProcessToJobObject, CreateJobObjectW, SetInformationJobObject, JOBOBJECT_EXTENDED_LIMIT_INFORMATION,
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JobObjectExtendedLimitInformation,
+};
 
 pub const WM_APP_TRAY: u32 = 0x8000 + 1;
 pub const WM_APP_STATE: u32 = 0x8000 + 2;
@@ -143,6 +151,31 @@ pub struct Controller {
     pub data_dir: PathBuf,
     pub exe_path: PathBuf,
     pub vlc_dir: PathBuf,
+    /// 子进程 Job 对象：主进程退出/崩溃时由系统自动终止全部播放子进程，避免孤儿进程留下黑框或占用音频。
+    job_handle: isize,
+}
+
+/// 创建 KILL_ON_JOB_CLOSE 的匿名 Job 对象；失败返回 0（退化为仅靠显式 kill + stdin EOF 退出）。
+fn create_worker_job() -> isize {
+    unsafe {
+        let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+        if job.is_null() {
+            return 0;
+        }
+        let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+        info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        let ok = SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            &info as *const _ as *const c_void,
+            size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        );
+        if ok == 0 {
+            CloseHandle(job);
+            return 0;
+        }
+        job as isize
+    }
 }
 
 impl Controller {
@@ -195,6 +228,7 @@ impl Controller {
             data_dir: config_dir,
             exe_path,
             vlc_dir,
+            job_handle: create_worker_job(),
         })
     }
 
@@ -443,6 +477,14 @@ impl Controller {
             .stderr(Stdio::piped())
             .creation_flags(CREATE_NO_WINDOW);
         let mut child = cmd.spawn().map_err(|e| format!("无法启动播放进程：{}", e))?;
+        if self.job_handle != 0 {
+            let ok = unsafe {
+                AssignProcessToJobObject(self.job_handle as HANDLE, child.as_raw_handle() as HANDLE)
+            };
+            if ok == 0 {
+                crate::log_warn!("将播放进程加入 Job 对象失败（错误码 {}），将依赖显式终止", std::io::Error::last_os_error().raw_os_error().unwrap_or(0));
+            }
+        }
         let stdin = child.stdin.take().ok_or_else(|| "播放进程 stdin 不可用".to_string())?;
         let stdout = child.stdout.take().ok_or_else(|| "播放进程 stdout 不可用".to_string())?;
         let stderr = child.stderr.take();
