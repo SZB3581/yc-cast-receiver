@@ -12,10 +12,10 @@ checks = []
 def check(name, cond, detail=""):
     checks.append(bool(cond)); print(("PASS " if cond else "FAIL ") + name + ((" | " + str(detail)) if detail else ""))
 
-# 1. 设备描述与固定名称
+# 1. 设备描述与默认设备名（PC投屏工具，可在 config.json 的 device_name 覆盖）
 xml = urllib.request.urlopen(f"http://{HOST}:{PORT}/description.xml", timeout=4).read().decode("utf-8")
 names = re.findall(r"<friendlyName>(.*?)</friendlyName>", xml)
-check("description.xml friendlyName 精确为 YC台式机", names == ["YC台式机"], names)
+check("description.xml friendlyName 默认为 PC投屏工具", names == ["PC投屏工具"], names)
 check("deviceType 为 MediaRenderer:1", "<deviceType>urn:schemas-upnp-org:device:MediaRenderer:1</deviceType>" in xml)
 check("声明 AVTransport/RenderingControl/ConnectionManager 三个服务", all(s in xml for s in ("AVTransport:1", "RenderingControl:1", "ConnectionManager:1")))
 for svc in ("AVTransport", "RenderingControl", "ConnectionManager"):

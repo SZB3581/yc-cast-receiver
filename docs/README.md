@@ -1,13 +1,13 @@
-# YC投屏接收端（YCCastReceiver）v1.0.0
+# PC、工控机、服务器端投屏工具-rust编写（YCCastReceiver）v1.1.0
 
-轻量级 Windows 桌面投屏接收软件：常驻托盘、默认不弹窗；手机视频 App 在同一 Wi-Fi 下发现名为 **「YC台式机」** 的设备后，把视频画面和声音实时投到电脑上播放。核心服务用 **Rust 原生 Win32** 实现，仅在投屏播放期间按需启动独立的 VLC 播放子进程，空闲时几乎不占资源。
+轻量级 Windows 桌面投屏接收软件：常驻托盘、默认不弹窗；手机视频 App 在同一 Wi-Fi 下发现名为 **「PC投屏工具」**（默认显示名称，可自定义）的设备后，把视频画面和声音实时投到电脑上播放。核心服务用 **Rust 原生 Win32** 实现，仅在投屏播放期间按需启动独立的 VLC 播放子进程，空闲时几乎不占资源。
 
 ---
 
 ## 1. 功能特性
 
 - **标准 DLNA/UPnP MediaRenderer**：实现 SSDP 发现、设备描述、AVTransport / RenderingControl / ConnectionManager 三个服务及 GENA 事件订阅。
-- **设备名称固定为「YC台式机」**：设备描述 `friendlyName`、SSDP 响应、托盘提示、主界面、配置读取全部引用同一常量；任何配置字段都无法改动它（见第 7 节）。
+- **设备名称可自定义**：默认显示为 **「PC投屏工具」**；在主界面点「修改名称」或托盘菜单「修改投屏显示名称…」即可改名（1–24 个字符），保存后设备描述 `friendlyName`、窗口标题、托盘提示与界面文案立即同步，无需重启（见第 7 节）。
 - **轻量后台常驻**：启动后默认隐藏到系统托盘，不弹出主界面；空闲时不加载播放内核。
 - **开机自启**：默认写入当前用户注册表 `HKCU\...\Run`（`"<exe>" --autostart`），登录后自动静默驻留；无需管理员权限。
 - **按需播放**：点播时才启动独立子进程 `YCCastReceiver.exe --player-worker` 加载 libVLC；停止或播放结束后子进程退出并释放内存。
@@ -35,17 +35,17 @@
 
 ### 3.1 安装包
 
-运行 `dist\YCCastReceiver-Setup-1.0.0.exe`：
+运行 `dist\PCCastTool-Rust-Setup-1.1.0.exe`：
 
 1. 选择安装目录（默认 `C:\Program Files\YCCastReceiver`）。
 2. 附加任务默认勾选「添加 Windows 防火墙放行规则（私有/域网络）」；可按需勾选「创建桌面快捷方式」。
-3. 安装完成后可勾选「立即启动 YC投屏接收端（后台驻留托盘）」——首次启动只显示托盘图标和一次性的就绪气泡，不弹主界面。
+3. 安装完成后可勾选「立即启动 PC、工控机、服务器端投屏工具-rust编写（后台驻留托盘）」——首次启动只显示托盘图标和一次性的就绪气泡，不弹主界面。
 
 安装器（Inno Setup 7.1.1 打包，约 30 MB）还会：
 
 - 写入当前用户自启项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YCCastReceiver = "<安装目录>\YCCastReceiver.exe" --autostart`（安装完即生效，不依赖程序先运行一次；程序每次启动也会按配置重新同步该值）；
 - 默认勾选并执行防火墙放行规则（仅 `private,domain` 配置文件，放行安装目录下的 `YCCastReceiver.exe`）；
-- 支持静默安装：`YCCastReceiver-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="目标目录"] /LOG="日志路径"`（静默模式下不会弹出「立即启动」勾选框，安装器会自动尝试后台启动一次）。
+- 支持静默安装：`PCCastTool-Rust-Setup-1.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="目标目录"] /LOG="日志路径"`（静默模式下不会弹出「立即启动」勾选框，安装器会自动尝试后台启动一次）；覆盖安装旧版时会清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
 
 > 打包说明：本机为 Windows 10 1607（build 14393）。Inno Setup 7.1.1 若启用 `ArchitecturesInstallIn64BitMode` 会切换到 64 位安装器模式，在该环境下所有 `[Run]` 子进程创建都会以错误 87 失败并弹窗；因此脚本刻意保持 **32 位安装模式**（`{sys}` 指向 `SysWOW64`，`netsh/taskkill/cmd` 均为 32 位程序，实测正常），安装目录用 `{commonpf64}` 显式落到 `C:\Program Files`。末尾启动 64 位主程序时经由 32 位 `cmd.exe /c start` 间接拉起，失败也不会弹窗。
 
@@ -63,12 +63,12 @@
 ### 3.2 启动方式
 
 - **开机自启（默认）**：登录 Windows 后自动后台启动，无窗口。
-- **开始菜单 → YC投屏接收端**：以 `--show` 启动并打开主界面；若已在后台运行则直接唤起主界面。
+- **开始菜单 → PC、工控机、服务器端投屏工具-rust编写**：以 `--show` 启动并打开主界面；若已在后台运行则直接唤起主界面。
 - **托盘图标**：双击/左键单击打开主界面；右键菜单见 5.2 节。
 
 ### 3.3 卸载
 
-「开始菜单 → YC投屏接收端 → 卸载 YC投屏接收端」，或「设置 → 应用」中卸载。卸载程序会结束正在运行的进程、移除开机自启注册表项和防火墙规则。用户配置与日志位于 `%APPDATA%\YCCastReceiver`，卸载不会删除，可手动清理。
+「开始菜单 → PC、工控机、服务器端投屏工具-rust编写 → 卸载 PC、工控机、服务器端投屏工具-rust编写」，或「设置 → 应用」中卸载。卸载程序会结束正在运行的进程、移除开机自启注册表项和防火墙规则。用户配置与日志位于 `%APPDATA%\YCCastReceiver`，卸载不会删除，可手动清理。
 
 ### 3.4 免安装（绿色）运行
 
@@ -78,14 +78,14 @@
 
 ## 4. 使用步骤（手机投屏）
 
-1. 确认手机与电脑连接**同一个 Wi-Fi / 局域网**，电脑端「YC投屏接收端」正在运行（任务栏右下角托盘有图标）。
+1. 确认手机与电脑连接**同一个 Wi-Fi / 局域网**，电脑端「PC、工控机、服务器端投屏工具-rust编写」正在运行（任务栏右下角托盘有图标）。
 2. 手机打开视频 App，播放任意视频，点击播放器上的 **TV / 投屏** 按钮。
-3. 在设备列表中选择 **「YC台式机」**，选中后电脑自动开始播放画面与声音，并**自动进入真全屏**：视频画面铺满整个屏幕，默认只显示画面（不显示控制栏或按钮占位）。
+3. 在设备列表中选择 **「PC投屏工具」**（或你改过的名字），选中后电脑自动开始播放画面与声音，并**自动进入真全屏**：视频画面铺满整个屏幕，默认只显示画面（不显示控制栏或按钮占位）。
 4. 全屏状态下移动鼠标，底部会浮现控制栏（播放/暂停、停止、音量/静音、进度条、退出全屏）；鼠标停止移动约 3 秒后控制栏自动隐藏，画面继续保持全屏。
 5. 按 `Esc` 或点击控制栏「退出全屏」回到普通窗口（本次播放不会再次自动全屏，播放继续）；播放结束或停止播放后自动退出全屏并完全收起回托盘待机，不保留黑屏/黑框/空窗口（无论投屏前主窗口是否打开），下一次投屏任务开始时再次自动真全屏。
 6. 播放中点击标题栏关闭按钮会及时隐藏到托盘并在后台继续播放；拖动进度条/音量、点击关闭按钮均不会卡死界面。播放中按 `Alt+F4` / 关闭按钮同样快速退出全屏并转入后台。
 
-> **iPhone「屏幕镜像」不支持**：iOS 的屏幕镜像使用 AirPlay 协议，本软件只实现 DLNA/UPnP 媒体渲染器；iPhone 用户需在视频 App 内使用其自带的 DLNA 投屏入口（部分 App 不提供则无法使用）。安卓手机在视频 App 播放页的「TV / 投屏」入口选择「YC台式机」即可。
+> **iPhone「屏幕镜像」不支持**：iOS 的屏幕镜像使用 AirPlay 协议，本软件只实现 DLNA/UPnP 媒体渲染器；iPhone 用户需在视频 App 内使用其自带的 DLNA 投屏入口（部分 App 不提供则无法使用）。安卓手机在视频 App 播放页的「TV / 投屏」入口选择「PC投屏工具」即可。
 
 ---
 
@@ -94,7 +94,7 @@
 ### 5.1 主界面
 
 - 顶部状态：「已停止 / 正在连接 / 正在投屏 / 缓冲中 / 已暂停 / 重连中 / 播放失败 / 播放结束」。
-- 右侧信息卡：本机设备名称 **YC台式机**（固定名称）、局域网地址 `IP:端口`、投屏服务状态、断线自动重连状态、投屏三步指引与排障提示。
+- 右侧信息卡：本机设备名称 **PC投屏工具**（默认名称）及其右上角「修改名称」按钮、局域网地址 `IP:端口`、投屏服务状态、断线自动重连状态、投屏三步指引与排障提示。修改名称会弹出对话框（输入框、`恢复默认` / `取消` / `保存`），保存后立即生效。
 - 底部控制栏：播放/暂停、停止、音量、静音、进度条（可拖动）、全屏；失败时出现「重试」。
 - 全屏交互：播放任务开始时自动进入真全屏（无边框、覆盖任务栏，视频窗口占满整屏）；全屏默认隐藏控制栏，只有鼠标移动才显示底部悬浮控制栏（不缩小视频画面），静止约 3 秒自动隐藏；`F11`/`Esc`/「退出全屏」回到普通窗口，播放不中断。
 - 快捷键：`F11` 全屏 / 退出全屏，`Esc` 退出全屏，`空格` 播放/暂停。
@@ -104,6 +104,7 @@
 | 菜单项 | 作用 |
 | --- | --- |
 | 打开主界面 | 显示并置前主窗口 |
+| 修改投屏显示名称… | 打开改名对话框（与主界面「修改名称」相同，保存后立即生效并写入 `config.json`） |
 | 状态：… | 只读显示当前状态 |
 | 暂停投屏 / 继续播放 | 切换暂停与继续 |
 | 停止投屏 | 停止当前播放并结束播放子进程 |
@@ -121,7 +122,7 @@
 ```text
 手机视频 App ──(1) SSDP M-SEARCH 239.255.255.250:1900──> YCCastReceiver（每张网卡各一个套接字）
       │  <──(2) HTTP 200 单播回复 LOCATION: http://<PC-IP>:<port>/description.xml
-      ├──(3) GET /description.xml 等（friendlyName=YC台式机）
+      ├──(3) GET /description.xml 等（friendlyName=PC投屏工具，可自定义）
       ├──(4) POST /upnp/control/AVTransport（SetAVTransportURI / Play / Pause / Stop / Seek…）
       ├──(5) SUBSCRIBE /upnp/event/AVTransport  →  NOTIFY LastChange 事件
       └──(6) 手机把媒体 URL 交给本软件，本软件启动播放子进程拉流
@@ -142,18 +143,24 @@
 
 ---
 
-## 7. 固定设备名称「YC台式机」的保证
+## 7. 自定义设备名称（默认「PC投屏工具」）
 
-1. **单一常量**：`src/util.rs` 中 `pub const DEVICE_NAME: &str = "YC台式机"`，设备描述 `friendlyName`、全部 SSDP 响应（`USN` 基于 UUID，`ST` 与 `LOCATION` 不带名称）、托盘提示、窗口标题、界面文案均引用该常量或由它派生。
-2. **配置不可覆盖**：`config.json` 若出现 `device_name` 或 `friendly_name` 字段会被忽略，日志记录告警「配置中的设备名称字段已被忽略：设备名称固定为『YC台式机』」；程序不会写出这两个字段。
-3. **无额外改名入口**：界面、托盘菜单、命令行参数均不提供修改设备名称的项。
-4. **持久身份**：`identity.txt` 仅保存 UUID（用于 UDN），损坏时会重建 UUID，但不影响名称恒为「YC台式机」。
+1. **默认值**：`src/util.rs` 中 `DEFAULT_DEVICE_NAME = "PC投屏工具"`；首次启动或配置未写 `device_name` 时使用该名称。
+2. **三种修改方式**（效果相同）：
+   - 主界面右侧信息卡 → 设备名右侧「修改名称」按钮；
+   - 托盘右键菜单 →「修改投屏显示名称…」；
+   - 退出程序后编辑 `%APPDATA%\YCCastReceiver\config.json` 的 `device_name` 字段，再启动程序。
+3. **校验规则**：去除首尾空白、合并连续空白、剔除控制字符后，须为 1–24 个字符；为空或超长时对话框内直接提示原因且不会保存，程序继续使用原名称。
+4. **立即生效**：保存后写入 `config.json`，`/description.xml` 的 `friendlyName` 按当前名称实时生成（无需重启），主窗口标题（`应用名 — 设备名`）、托盘提示、界面三步指引与失败提示文案同步更新；手机端刷新或重新搜索投屏列表即可看到新名称。改名对话框内「恢复默认」可一键填回 `PC投屏工具`。
+5. **旧字段兼容**：`friendly_name` 为旧字段，出现时忽略并在日志记录告警「旧字段，已忽略；请改用 device_name」。
+6. **持久身份**：`identity.txt` 仅保存 UUID（用于 UDN），与设备名称无关。
 
-验收方法（任选其一）：
+验收方法：
 
-- 手机投屏列表应显示 **YC台式机**。
-- 电脑浏览器打开 `http://127.0.0.1:39780/description.xml`，搜索 `<friendlyName>`，应严格为 `<friendlyName>YC台式机</friendlyName>`。
-- 在 `config.json` 中手工加入 `"device_name": "测试改名", "friendly_name": "ABC"` 并重启，仍显示「YC台式机」，日志出现忽略告警。
+- 打开主界面点「修改名称」，输入如 `会议室 大屏` 并保存：窗口标题、界面信息卡与设备描述立即变化。
+- 浏览器打开 `http://127.0.0.1:39780/description.xml`，默认应严格为 `<friendlyName>PC投屏工具</friendlyName>`；改名后立即返回新名称。
+- 在 `config.json` 手工写入 `"device_name": "  工控机  一号 ", "friendly_name": "ABC"` 并启动：名称规范化为「工控机 一号」，`friendly_name` 被忽略并记告警。
+- 自动化覆盖：`python tests/test_device_name.py` → `12/12 passed`。
 
 ---
 
@@ -171,7 +178,7 @@
 | `--first-run` | 启动后显示一次「已后台运行」托盘气泡 |
 | `--config-dir <目录>` | 使用指定数据目录（测试/多配置隔离） |
 | `--port <端口>` / `--http-port <端口>` | 覆盖 HTTP 监听端口（1024–65535） |
-| `--version` | 保留参数（无控制台窗口，不打印文本） |
+| `--version` | 打印应用名与版本号后退出（如 `PC、工控机、服务器端投屏工具-rust编写 1.1.0`；GUI 子系统程序需重定向输出，如 `YCCastReceiver.exe --version > ver.txt`） |
 | `--player-worker --hwnd <h> --vlc-dir <d> [--caching-ms n] [--hardware-decode 0|1]` | 内部播放子进程入口，不应手动调用 |
 
 数据文件：
@@ -194,9 +201,9 @@
 | 类型 | 触发 | 最终提示（重试耗尽后） |
 | --- | --- | --- |
 | `TIMEOUT` | 打开后长时间未收到首帧 | 打开视频超时（已自动重试 n 次）。请确认手机与电脑在同一 Wi-Fi，且该视频能在手机上正常播放，然后点击「重试」。 |
-| `STALL` | 播放卡死，或点播流在远离片尾处异常提前结束（断网/服务器断开） | 视频加载中断，自动重连未成功。请检查网络后点击「重试」，或在手机上重新选择「YC台式机」投屏。 |
+| `STALL` | 播放卡死，或点播流在远离片尾处异常提前结束（断网/服务器断开） | 视频加载中断，自动重连未成功。请检查网络后点击「重试」，或在手机上重新选择当前设备名称投屏。 |
 | `WORKER` / `EOF` | 播放子进程启动失败、缺少运行库、异常退出 | 播放进程异常退出。请点击「重试」；若仍失败，请重新安装本软件或查看日志。 |
-| `PLAYBACK` | libVLC 报播放错误（404、链接失效、格式/DRM 不支持等） | 无法播放这个视频。可能是视频链接已失效、需要会员登录，或格式/DRM 保护不受支持。请在手机上重新选择「YC台式机」；若仍失败，可切换清晰度或更换视频。 |
+| `PLAYBACK` | libVLC 报播放错误（404、链接失效、格式/DRM 不支持等） | 无法播放这个视频。可能是视频链接已失效、需要会员登录，或格式/DRM 保护不受支持。请在手机上重新选择当前设备名称；若仍失败，可切换清晰度或更换视频。 |
 
 - **自动重连**：默认开启，最多 3 次，首次等待 1.2 s 后按 1.2 s × 次数递增；重连时尽量从上次播放位置续播（`start_ms`）；恢复播放并稳定 4 s 后重试计数清零。
 - **提前结束判定**：点播流（已知时长）在 `当前位置 + 1.5 s < 总时长` 时收到结束事件，按连接中断处理并重连，而不是当作正常播完。
@@ -214,7 +221,7 @@
 | --- | --- |
 | `tests/acceptance.py` 端到端验收 | **23/23 PASS**（设备描述、SCPD、SSDP、SOAP、播控全流程、错误码） |
 | SSDP 发现 | `MediaRenderer:1` 回复 1 条；`ssdp:all` 回复 6 条目标；`upnp:rootdevice` 回复 1 条 |
-| 固定名称 | description `friendlyName == ['YC台式机']`；配置注入 `device_name`/`friendly_name` 仍为「YC台式机」，日志出现忽略告警 |
+| 自定义设备名 | 默认 `description` 的 `friendlyName == ['PC投屏工具']`；`config.json` 预置 `"device_name": "  工控机  一号 "` 启动后规范化并生效为「工控机 一号」；主界面/托盘改名对话框保存后 `description.xml`、窗口标题、`config.json` 立即同步；空名称被拒绝；「恢复默认」还原「PC投屏工具」；旧字段 `friendly_name` 被忽略并告警（`tests/test_device_name.py` 12/12 PASS） |
 | 播放全链路 | `sample_ff.mp4`（H.264 640×360 + AAC，12 s）：PLAYING、时长 0:00:12、进度随时间推进 |
 | 暂停/继续 | `PAUSED_PLAYBACK`（位置冻结 0:00:07）；继续后 `PLAYING` 并继续推进 |
 | Seek | 6 s 处跳转稳定到 0:00:06~0:00:07 并继续播放 |
@@ -249,17 +256,21 @@
 
 > 结论：空闲时保持 10 MB 级内存与 0.1% 单核级 CPU；播放时内存主要由 VLC 子进程占用，停止即释放。
 
-### 10.3 安装包实测（2026-12-26，`dist\YCCastReceiver-Setup-1.0.0.exe`，约 31.4 MB）
+### 10.3 安装包实测（2026-12-30，`dist\PCCastTool-Rust-Setup-1.1.0.exe`，约 31.4 MB）
 
 | 步骤 | 实测结果 |
 | --- | --- |
-| 静默安装（默认目录） | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 退出码 0，无任何错误弹窗；文件落到 `C:\Program Files\YCCastReceiver`（exe、`assets`、`vlc` 313 个文件、`docs`、`unins000.exe` 齐全） |
-| 开始菜单 | `C:\ProgramData\Microsoft\Windows\Start Menu\Programs\YC投屏接收端\` 下生成 `YC投屏接收端.lnk`、`使用说明.lnk`、`卸载 YC投屏接收端.lnk`；桌面快捷方式为可选任务（默认不建） |
-| 防火墙规则 | `netsh advfirewall firewall show rule name="YC投屏接收端"` 命中 1 条：已启用、入站、允许、配置文件=域,专用、程序=`C:\Program Files\YCCastReceiver\YCCastReceiver.exe` |
-| 开机自启项 | `HKCU\...\CurrentVersion\Run\YCCastReceiver = "C:\Program Files\YCCastReceiver\YCCastReceiver.exe" --autostart`（安装器写入，卸载器自动删除） |
-| 已安装副本功能回归 | 从安装目录启动后运行 `tests/acceptance.py`：**23/23 PASS**（含固定名称「YC台式机」、SSDP、播控全流程、Seek、错误码） |
-| 卸载（`unins000.exe /VERYSILENT`） | 退出码 0；进程被结束；`C:\Program Files\YCCastReceiver` 目录删除；开始菜单文件夹与快捷方式删除；`Run` 值删除；防火墙规则删除；卸载注册表项删除 |
+| 安装包版本信息 | ProductName=`PC、工控机、服务器端投屏工具-rust编写`；FileDescription=`PC、工控机、服务器端投屏工具-rust编写 安装程序`；FileVersion=`1.1.0`；CompanyName=`PC Cast Tool` |
+| 静默安装（默认目录） | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 退出码 0，无错误弹窗；文件落到 `C://Program Files\YCCastReceiver`（`YCCastReceiver.exe` 846,336 字节、`assets`、`vlc`、`docs`、`unins000.exe` 齐全） |
+| 开始菜单 | `C://ProgramData//Microsoft//Windows//Start Menu\Programs\PC、工控机、服务器端投屏工具-rust编写\` 下生成同名主快捷方式、`使用说明.lnk`、`卸载 PC、工控机、服务器端投屏工具-rust编写.lnk`；桌面快捷方式为可选任务（默认不建） |
+| 防火墙规则 | `netsh advfirewall firewall show rule name="PC、工控机、服务器端投屏工具-rust编写"` 命中 1 条：已启用、入站、允许、配置文件=域,专用；升级前的旧规则 `YC投屏接收端` 已被清理（查询无匹配） |
+| 开机自启项 | `HKCU\...\CurrentVersion\Run\YCCastReceiver = "C://Program Files//YCCastReceiver//YCCastReceiver.exe" --autostart`（安装器写入，卸载器自动删除） |
+| 已安装副本功能回归 | 以 `YCCAST_EXE="C://Program Files//YCCastReceiver//YCCastReceiver.exe"` 运行 `tests/test_device_name.py`：**12/12 PASS**（配置预置名称、改名对话框、即时生效、持久化、恢复默认）；同一构建产物（`target/release/YCCastReceiver.exe`）另跑 `tests/acceptance.py`：**23/23 PASS** |
+| 卸载（`unins000.exe /VERYSILENT`） | 进程被结束；`C://Program Files\YCCastReceiver` 目录删除；开始菜单文件夹与快捷方式删除；`Run` 值删除；防火墙规则删除；卸载注册表项删除（首次调用因文件占用返回 1，重试一次退出码 0 且清理完整） |
 | 残留 | 仅 `%APPDATA%\YCCastReceiver`（用户配置/日志，按设计保留） |
+
+> 历史版本：v1.0.0 安装包（`YCCastReceiver-Setup-1.0.0.exe`，2026-12-26）同样通过静默安装/卸载与 23/23 验收；v1.1.0 起安装包更名为 `PCCastTool-Rust-Setup-1.1.0.exe`，覆盖安装时自动清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
+
 
 > 环境限制说明：本机在自动化会话（受限沙箱）中运行安装器时，**32 位进程无法拉起 64 位程序**（连 `SysWOW64\cmd.exe` 启动 `notepad.exe` 副本都会被拒），因此安装器末尾「立即后台启动」一步在沙箱会话里不会真正拉起进程（但不会报错，自启项已写好，注销/重启或正常双击开始菜单图标即可运行）。在桌面正常双击安装包（不在沙箱里）时 `cmd /c start` 可正常拉起主程序。首次实测时若看到 `CreateProcess 失败；错误代码 87` 弹窗，即旧版脚本启用了 64 位安装模式所致，已在当前脚本中规避。
 
@@ -269,11 +280,11 @@
 
 | 编号 | 验收项 | 操作/检查方法 | 通过标准 |
 | --- | --- | --- | --- |
-| A1 | 安装与卸载 | 双击运行 `dist\YCCastReceiver-Setup-1.0.0.exe` 完成安装（或 `/?` 查看静默参数）；确认 `C:\Program Files\YCCastReceiver`、开始菜单、`HKCU\...\Run\YCCastReceiver`、`netsh advfirewall firewall show rule name="YC投屏接收端"`；再执行开始菜单里的卸载 | 安装全程无错误弹窗；上述四项均存在/生效；卸载后进程结束、程序目录/开始菜单/自启项/防火墙规则全部清除（配置日志 `%APPDATA%\YCCastReceiver` 保留） |
+| A1 | 安装与卸载 | 双击运行 `dist\PCCastTool-Rust-Setup-1.1.0.exe` 完成安装（或 `/?` 查看静默参数）；确认 `C://Program Files\YCCastReceiver`、开始菜单「PC、工控机、服务器端投屏工具-rust编写」、`HKCU\...\Run\YCCastReceiver`、`netsh advfirewall firewall show rule name="PC、工控机、服务器端投屏工具-rust编写"`；再执行开始菜单里的卸载 | 安装全程无错误弹窗；上述四项均存在/生效；卸载后进程结束、程序目录/开始菜单/自启项/防火墙规则全部清除（配置日志 `%APPDATA%\YCCastReceiver` 保留） |
 | A2 | 默认隐藏启动 | 无参数启动或重启电脑登录后观察 | 不弹出主界面，托盘出现图标，任务管理器仅一个 `YCCastReceiver.exe` 且内存约 10–15 MB |
 | A3 | 开机自启 | 安装后首次启动，注销/重启 Windows 并登录（或查看 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YCCastReceiver`） | 无需手动打开即已驻留托盘；注册表值为 `"<安装目录>\YCCastReceiver.exe" --autostart` |
-| A4 | 固定设备名（配置不可改） | 手机投屏列表查看；浏览器打开 `/description.xml`；在 `config.json` 加入 `device_name`/`friendly_name` 后重启 | 三处均严格显示 **YC台式机**，日志有忽略告警 |
-| A5 | 手机发现与投屏 | 同一 Wi-Fi 下，手机视频 App 点击 TV/投屏，选择「YC台式机」 | 电脑开始播放画面与声音；界面/托盘显示「正在投屏」 |
+| A4 | 自定义设备名 | 主界面点「修改名称」或托盘菜单「修改投屏显示名称…」输入新名称并保存；浏览器打开 `/description.xml`；手机投屏列表查看；再点「恢复默认」 | 默认显示 **PC投屏工具**；保存后 `friendlyName`、窗口标题、界面文案立即变为新名称并写入 `config.json` 的 `device_name`；空名称被拒绝；「恢复默认」还原 **PC投屏工具** |
+| A5 | 手机发现与投屏 | 同一 Wi-Fi 下，手机视频 App 点击 TV/投屏，选择「PC投屏工具」（或自定义名称） | 电脑开始播放画面与声音；界面/托盘显示「正在投屏」 |
 | A6 | 播控 | 在主界面或托盘依次执行暂停、继续、拖动进度、音量、静音、停止、播放 | 状态与画面/声音同步变化；停止后子进程退出 |
 | A7 | 进度与时长 | 播放一个已知时长视频，拖动/观察进度 | 总时长正确，进度随时间推进；Seek 到目标位置附近并继续播放 |
 | A8 | 首帧超时与失败提示 | 用不可达/404 的媒体 URL 投屏 | 按设定次数自动重试；耗尽后主界面/托盘显示对应中文失败原因并可「重试」 |
@@ -285,6 +296,7 @@
 | A14 | GENA 事件 | 运行 `python tests/test_gena.py`（默认连接 192.168.9.102:39780，可按需修改） | 订阅/续订/退订均为 200，播放期间收到多条 `LastChange` 通知，退订后为 0 条 |
 | A15 | 真全屏与自动全屏 | 运行 `python tests/test_fullscreen_ui.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 24/24 passed`：播放任务开始自动真全屏、视频窗口占满整屏、默认隐藏控制栏、鼠标移动显示悬浮控制栏、静止约 3 秒自动隐藏、点击控制栏按钮有效、Esc 退出后播放继续 |
 | A16 | 播放收起与关闭稳定性 | 运行 `python tests/test_playback_cleanup.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 37/37 passed`：拖动进度条松手不卡死；播放中/全屏/待机点击关闭按钮 1 秒内完成并保持响应；播放结束或停止后自动收起至托盘待机，主窗口与视频宿主均不可见、非全屏且非置顶 |
+| A17 | 设备名自定义自动化 | 运行 `python tests/test_device_name.py`（自动启动被测程序并使用独立配置目录） | 输出 `RESULT: 12/12 passed`：配置预置名称规范化、改名对话框、空名称拒绝、`friendlyName`/标题/配置即时同步、恢复默认 |
 
 ---
 
@@ -309,8 +321,8 @@
 ```text
 src/
   main.rs          入口：参数解析、单实例互斥、服务启动、退出清理
-  util.rs          常量（DEVICE_NAME 等）、XML/URL/时间工具
-  config.rs        配置读写与校验（忽略改名字段）
+  util.rs          常量（APP_NAME / APP_VERSION / DEFAULT_DEVICE_NAME）、设备名校验、XML/URL/时间工具
+  config.rs        配置读写与校验（含 device_name 设备名）
   identity.rs      持久 UUID
   autostart.rs     HKCU Run 自启同步
   logging.rs       文件日志与轮转
@@ -339,7 +351,7 @@ cargo build --release --offline
 
 - 仅依赖 crates：`serde_json`、`roxmltree`、`winreg`、`if-addrs`、`socket2`、`time`、`windows-sys`；不使用 C/C++ 构建脚本。
 - 图标生成：`python tools/gen_icons.py`（需要 Pillow）。
-- 安装包编译：安装 Inno Setup 6/7 后执行 `ISCC.exe installer\YCCastReceiver.iss`，输出到 `dist\YCCastReceiver-Setup-1.0.0.exe`。
+- 安装包编译：安装 Inno Setup 6/7 后执行 `ISCC.exe installer\YCCastReceiver.iss`，输出到 `dist\PCCastTool-Rust-Setup-1.1.0.exe`。
 - 测试素材生成：`python tests/gen_test_avi.py testdata/sample.avi 12` 生成 MJPEG+PCM 的 AVI，再用 ffmpeg 转成 `testdata/sample_ff.mp4`（H.264+AAC）。`testdata/` 为测试产物，不随安装包发布。
 
 ---
@@ -347,4 +359,5 @@ cargo build --release --offline
 ## 14. 第三方组件与许可
 
 - **VLC media player 3.0.24（Windows 64-bit 便携版）**：随包提供未修改的 `libvlc.dll`、`libvlccore.dll` 及 `plugins` 子集（为减小体积移除了 GUI、可视化、服务发现、推流/封装输出等与视频播放渲染无关的插件目录）；版权与许可文件见安装目录 `vlc\COPYING.txt`、`vlc\AUTHORS.txt`。VLC 主体以 GNU GPL v2+ / LGPL v2.1+ 发布；本软件通过独立子进程与 stdin/stdout 管道调用 libVLC，不静态链接 VLC 代码。
-- **本项目代码**：MIT License（见 `Cargo.toml`）。
+- **本项目代码**：MIT License（见 `Cargo.toml`、`LICENSE`）。
+- **软件本体与付费服务**：客户端软件本体按 MIT 许可免费提供、源码公开；付费的是本专家提供的咨询/排障/配置服务（详见 `docs/LISTING.md`），软件内无任何内购、订阅校验或额外收费项。

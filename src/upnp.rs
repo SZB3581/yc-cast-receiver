@@ -3,7 +3,7 @@
 use crate::controller::{Controller, UpnpError};
 use crate::events::{parse_callbacks, parse_timeout, EventService};
 use crate::util::{
-    format_upnp_time, http_date, xml_escape, DEVICE_NAME, DEVICE_TYPE, SERVER_HEADER, SERVICE_AVT, SERVICE_CMS,
+    format_upnp_time, http_date, xml_escape, APP_VERSION, DEVICE_TYPE, SERVER_HEADER, SERVICE_AVT, SERVICE_CMS,
     SERVICE_RCS,
 };
 use roxmltree::Document;
@@ -37,7 +37,7 @@ pub fn bind_http(preferred: u16) -> std::io::Result<(TcpListener, u16)> {
     Err(last_err.unwrap_or_else(|| std::io::Error::new(std::io::ErrorKind::AddrInUse, "没有可用端口")))
 }
 
-pub fn build_description(uuid: &str) -> String {
+pub fn build_description(uuid: &str, device_name: &str) -> String {
     format!(
         r#"<?xml version="1.0" encoding="utf-8"?>
 <root xmlns="urn:schemas-upnp-org:device-1-0" xmlns:dlna="urn:schemas-dlna-org:device-1-0">
@@ -45,11 +45,11 @@ pub fn build_description(uuid: &str) -> String {
   <device>
     <deviceType>{device_type}</deviceType>
     <friendlyName>{friendly}</friendlyName>
-    <manufacturer>YC</manufacturer>
-    <manufacturerURL>https://www.example.invalid/yc</manufacturerURL>
-    <modelDescription>YC Cast Receiver - DLNA/UPnP MediaRenderer</modelDescription>
-    <modelName>YC Cast Receiver</modelName>
-    <modelNumber>1.0.0</modelNumber>
+    <manufacturer>PC Cast Tool</manufacturer>
+    <manufacturerURL>https://github.com/SZB3581/yc-cast-receiver</manufacturerURL>
+    <modelDescription>PC Cast Tool - DLNA/UPnP MediaRenderer (Rust)</modelDescription>
+    <modelName>PC Cast Tool (Rust)</modelName>
+    <modelNumber>{model_version}</modelNumber>
     <serialNumber>{serial}</serialNumber>
     <UDN>uuid:{uuid}</UDN>
     <dlna:X_DLNADOC>DMR-1.50</dlna:X_DLNADOC>
@@ -83,7 +83,8 @@ pub fn build_description(uuid: &str) -> String {
 </root>
 "#,
         device_type = DEVICE_TYPE,
-        friendly = DEVICE_NAME,
+        friendly = xml_escape(device_name),
+        model_version = APP_VERSION,
         serial = xml_escape(uuid),
         uuid = xml_escape(uuid),
         service_avt = SERVICE_AVT,
@@ -107,11 +108,9 @@ impl Drop for ConnGuard {
     }
 }
 
-pub fn serve(listener: TcpListener, ctrl: Arc<Controller>, uuid: String) {
+pub fn serve(listener: TcpListener, ctrl: Arc<Controller>) {
     let _ = listener.set_nonblocking(true);
     let active = Arc::new(AtomicUsize::new(0));
-    let description = build_description(&uuid);
-    let desc_bytes = description.into_bytes();
     while !ctrl.shutdown.load(Ordering::SeqCst) {
         match listener.accept() {
             Ok((stream, peer)) => {
@@ -122,12 +121,11 @@ pub fn serve(listener: TcpListener, ctrl: Arc<Controller>, uuid: String) {
                 active.fetch_add(1, Ordering::SeqCst);
                 let guard = ConnGuard(active.clone());
                 let ctrl = ctrl.clone();
-                let desc = desc_bytes.clone();
                 thread::Builder::new()
                     .name("upnp-http".into())
                     .spawn(move || {
                         let _guard = guard;
-                        handle_connection(stream, peer.ip().to_string(), &ctrl, &desc);
+                        handle_connection(stream, peer.ip().to_string(), &ctrl);
                     })
                     .ok();
             }
@@ -197,7 +195,7 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|w| w == needle)
 }
 
-fn handle_connection(mut stream: TcpStream, client_ip: String, ctrl: &Arc<Controller>, description: &[u8]) {
+fn handle_connection(mut stream: TcpStream, client_ip: String, ctrl: &Arc<Controller>) {
     let req = match read_request(&mut stream) {
         Some(r) => r,
         None => return,
@@ -205,7 +203,14 @@ fn handle_connection(mut stream: TcpStream, client_ip: String, ctrl: &Arc<Contro
     let is_head = req.method == "HEAD";
     match (req.method.as_str(), req.path.as_str()) {
         ("GET", "/description.xml") | ("HEAD", "/description.xml") => {
-            write_response(&mut stream, 200, &[("CONTENT-TYPE", "text/xml; charset=\"utf-8\"")], if is_head { &[] } else { description });
+            // 每次请求都按当前配置生成设备描述，修改设备名称后立即对新请求生效。
+            let xml = build_description(&ctrl.uuid, &ctrl.device_name());
+            write_response(
+                &mut stream,
+                200,
+                &[("CONTENT-TYPE", "text/xml; charset=\"utf-8\"")],
+                if is_head { &[] } else { xml.as_bytes() },
+            );
         }
         ("GET", "/icon.png") | ("HEAD", "/icon.png") => {
             write_response(&mut stream, 200, &[("CONTENT-TYPE", "image/png"), ("CACHE-CONTROL", "max-age=86400")], if is_head { &[] } else { ICON_PNG });
@@ -220,7 +225,7 @@ fn handle_connection(mut stream: TcpStream, client_ip: String, ctrl: &Arc<Contro
             write_xml(&mut stream, SCPD_CMS, is_head);
         }
         ("GET", "/") | ("HEAD", "/") => {
-            write_response(&mut stream, 200, &[("CONTENT-TYPE", "text/plain; charset=utf-8")], if is_head { &[] } else { b"YC Cast Receiver (DLNA MediaRenderer)" });
+            write_response(&mut stream, 200, &[("CONTENT-TYPE", "text/plain; charset=utf-8")], if is_head { &[] } else { b"PC Cast Tool (DLNA MediaRenderer)" });
         }
         ("POST", "/upnp/control/AVTransport") => handle_soap(&mut stream, ctrl, Service::Avt, &req, &client_ip),
         ("POST", "/upnp/control/RenderingControl") => handle_soap(&mut stream, ctrl, Service::Rcs, &req, &client_ip),
@@ -682,15 +687,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn description_friendly_name_is_exact() {
-        let xml = build_description("11111111-2222-4333-8444-555555555555");
+    fn description_friendly_name_is_configurable_and_escaped() {
+        let xml = build_description("11111111-2222-4333-8444-555555555555", "PC投屏工具");
         let doc = Document::parse(&xml).unwrap();
         let node = doc
             .descendants()
             .find(|n| n.is_element() && n.tag_name().name() == "friendlyName")
             .unwrap();
-        assert_eq!(node.text(), Some("YC台式机"));
+        assert_eq!(node.text(), Some("PC投屏工具"));
         assert!(!xml.contains("computer"));
+
+        let custom = build_description("11111111-2222-4333-8444-555555555555", "客厅 & <书房>");
+        assert!(custom.contains("<friendlyName>客厅 &amp; &lt;书房&gt;</friendlyName>"));
+        assert!(Document::parse(&custom).is_ok());
     }
 
     #[test]

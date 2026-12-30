@@ -1,7 +1,7 @@
-; YC投屏接收端 安装脚本（Inno Setup 6/7）
-#define MyAppName "YC投屏接收端"
-#define MyAppVersion "1.0.0"
-#define MyAppPublisher "YC"
+﻿; PC、工控机、服务器端投屏工具-rust编写 安装脚本（Inno Setup 6/7）
+#define MyAppName "PC、工控机、服务器端投屏工具-rust编写"
+#define MyAppVersion "1.1.0"
+#define MyAppPublisher "PC Cast Tool"
 #define MyAppExeName "YCCastReceiver.exe"
 
 [Setup]
@@ -21,7 +21,11 @@ ArchitecturesAllowed=x64compatible
 ; （日志：RedirectionGuard status ... SetProcessMitigationPolicy failed with error code 87）。
 ; 保持 32 位安装模式（{sys} 指向 SysWOW64）时 [Run] 正常；因此安装目录显式用 {commonpf64} 仍落到 C:\Program Files。
 OutputDir=..\dist
-OutputBaseFilename=YCCastReceiver-Setup-{#MyAppVersion}
+OutputBaseFilename=PCCastTool-Rust-Setup-{#MyAppVersion}
+VersionInfoVersion={#MyAppVersion}
+VersionInfoProductName={#MyAppName}
+VersionInfoDescription={#MyAppName} 安装程序
+VersionInfoCompany={#MyAppPublisher}
 SetupIconFile=..\assets\app.ico
 UninstallDisplayIcon={app}\{#MyAppExeName}
 UninstallDisplayName={#MyAppName}
@@ -50,14 +54,19 @@ Source: "..\docs\README.md"; DestDir: "{app}\docs"; Flags: ignoreversion isreadm
 Source: "..\docs\CONFIG.md"; DestDir: "{app}\docs"; Flags: ignoreversion
 
 [Icons]
-Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--show"; Comment: "打开 YC投屏接收端主界面"
+Name: "{autoprograms}\{#MyAppName}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--show"; Comment: "打开应用主界面"
 Name: "{autoprograms}\{#MyAppName}\使用说明"; Filename: "{app}\docs\README.md"
 Name: "{autoprograms}\{#MyAppName}\卸载 {#MyAppName}"; Filename: "{uninstallexe}"
 Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Parameters: "--show"; Tasks: desktopicon
 
+[InstallDelete]
+; 覆盖升级时清理旧版开始菜单分组。
+Type: filesandordirs; Name: "{autoprograms}\YC投屏接收端"
+
 [Run]
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""YC投屏接收端"""; Flags: runhidden; Tasks: firewall
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""YC投屏接收端"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""YC投屏接收端"""; Flags: runhidden
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#MyAppName}"""; Flags: runhidden; Tasks: firewall
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall add rule name=""{#MyAppName}"" dir=in action=allow program=""{app}\{#MyAppExeName}"" enable=yes profile=private,domain"; Flags: runhidden; Tasks: firewall
 ; 启动应用：本机 Win10 1607 上 Inno 7.1.1 直接 CreateProcess 64 位 EXE 会失败（错误 87，
 ; 仅 64 位目标触发，32 位程序正常），故经 32 位 cmd.exe 的 start 间接启动（{sys} 指向 SysWOW64）。
 Filename: "{sys}\cmd.exe"; Parameters: "/c start """" ""{app}\{#MyAppExeName}"" --first-run"; Description: "立即启动 {#MyAppName}（后台驻留托盘）"; Flags: nowait runhidden postinstall skipifsilent
@@ -72,7 +81,7 @@ Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueType: 
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM {#MyAppExeName} /F"; Flags: runhidden; RunOnceId: "StopApp"
-Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""YC投屏接收端"""; Flags: runhidden; RunOnceId: "RemoveFirewall"
+Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#MyAppName}"""; Flags: runhidden; RunOnceId: "RemoveFirewall"
 
 [UninstallDelete]
 ; 卸载器会删掉自己创建的快捷方式，但默认不删除空的程序组文件夹，这里补一条。

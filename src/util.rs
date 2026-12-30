@@ -1,17 +1,48 @@
 //! 通用工具：常量、XML/URL 处理、时间格式与字符串截断。
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const APP_NAME: &str = "YC投屏接收端";
+pub const APP_NAME: &str = "PC、工控机、服务器端投屏工具-rust编写";
 pub const APP_ID: &str = "YCCastReceiver";
-pub const APP_VERSION: &str = "1.0.0";
-/// 手机投屏列表中显示的设备名称。按需求固定，不提供任何覆盖入口。
-pub const DEVICE_NAME: &str = "YC台式机";
+pub const APP_VERSION: &str = "1.1.0";
+/// 手机投屏列表中显示的默认设备名称；用户可在界面或 config.json 中自由修改并保存。
+pub const DEFAULT_DEVICE_NAME: &str = "PC投屏工具";
+/// 设备名称最多允许的字符数（按 Unicode 字符计）。
+pub const MAX_DEVICE_NAME_CHARS: usize = 24;
 pub const SERVICE_AVT: &str = "urn:schemas-upnp-org:service:AVTransport:1";
 pub const SERVICE_RCS: &str = "urn:schemas-upnp-org:service:RenderingControl:1";
 pub const SERVICE_CMS: &str = "urn:schemas-upnp-org:service:ConnectionManager:1";
 pub const DEVICE_TYPE: &str = "urn:schemas-upnp-org:device:MediaRenderer:1";
 pub const SSDP_ADDR: &str = "239.255.255.250:1900";
 pub const SERVER_HEADER: &str = "Windows/10 UPnP/1.0 YCCast/1.0";
+
+/// 规范化用户输入的投屏显示名称：去掉控制字符、首尾空白并合并连续空白。
+/// 为空、仅空白或超过 [`MAX_DEVICE_NAME_CHARS`] 个字符时返回错误说明。
+pub fn normalize_device_name(raw: &str) -> Result<String, String> {
+    let mut out = String::with_capacity(raw.len());
+    let mut last_space = false;
+    for ch in raw.chars() {
+        if ch.is_control() {
+            continue;
+        }
+        if ch.is_whitespace() {
+            if !out.is_empty() && !last_space {
+                out.push(' ');
+                last_space = true;
+            }
+        } else {
+            out.push(ch);
+            last_space = false;
+        }
+    }
+    let out = out.trim_end().to_string();
+    if out.is_empty() {
+        return Err("设备名称不能为空".into());
+    }
+    if out.chars().count() > MAX_DEVICE_NAME_CHARS {
+        return Err(format!("设备名称最多 {} 个字符", MAX_DEVICE_NAME_CHARS));
+    }
+    Ok(out)
+}
 
 pub fn xml_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 16);
@@ -313,5 +344,17 @@ mod tests {
     #[test]
     fn xml_escape_works() {
         assert_eq!(xml_escape("a<&\"'>"), "a&lt;&amp;&quot;&apos;&gt;");
+    }
+
+    #[test]
+    fn device_name_normalization() {
+        assert_eq!(normalize_device_name("  电脑  01 \n").unwrap(), "电脑 01");
+        assert_eq!(normalize_device_name(DEFAULT_DEVICE_NAME).unwrap(), DEFAULT_DEVICE_NAME);
+        assert!(normalize_device_name("   \t \r\n ").is_err());
+        assert!(normalize_device_name("").is_err());
+        let max = "名".repeat(MAX_DEVICE_NAME_CHARS);
+        assert_eq!(normalize_device_name(&max).unwrap(), max);
+        let too_long = "名".repeat(MAX_DEVICE_NAME_CHARS + 1);
+        assert!(normalize_device_name(&too_long).unwrap_err().contains("最多"));
     }
 }

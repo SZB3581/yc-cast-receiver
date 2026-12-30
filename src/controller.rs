@@ -291,6 +291,29 @@ impl Controller {
         self.state.lock().unwrap().cfg.clone()
     }
 
+    /// 当前手机投屏列表中显示的设备名称。
+    pub fn device_name(&self) -> String {
+        self.state.lock().unwrap().cfg.device_name.clone()
+    }
+
+    /// 修改设备名称：校验并规范化 → 更新内存配置 → 写入 config.json → 通知界面/托盘立即刷新。
+    /// UPnP 设备描述每次请求都读取最新配置，因此无需重启即可对新请求生效。
+    pub fn set_device_name(&self, raw: &str) -> Result<String, String> {
+        let name = crate::util::normalize_device_name(raw)?;
+        let (old, cfg) = {
+            let mut g = self.state.lock().unwrap();
+            let old = g.cfg.device_name.clone();
+            g.cfg.device_name = name.clone();
+            (old, g.cfg.clone())
+        };
+        self.save_config(&cfg);
+        if old != name {
+            crate::logging::info(&format!("设备名称已更新：「{}」→「{}」", old, name));
+        }
+        self.notify_ui();
+        Ok(name)
+    }
+
     /// 托盘菜单切换布尔配置并持久化；返回 None 表示未知配置键。
     pub fn toggle_config_bool(&self, key: &str) -> Option<bool> {
         let (val, cfg) = {
@@ -769,7 +792,7 @@ impl Controller {
                 g.reconnect_at = Some(Instant::now() + Duration::from_millis(delay.clamp(300, 15_000)));
                 emit = true;
             } else {
-                let (msg, code) = failure_message(kind, g.reconnect_attempt, g.cfg.reconnect_max_attempts);
+                let (msg, code) = failure_message(kind, g.reconnect_attempt, g.cfg.reconnect_max_attempts, &g.cfg.device_name);
                 g.phase = Phase::Error;
                 g.transport = "STOPPED";
                 g.transport_status = "ERROR_OCCURRED";
@@ -1290,7 +1313,7 @@ fn current_actions(transport: &str) -> &'static str {
     }
 }
 
-fn failure_message(kind: &str, attempts: u32, max: u32) -> (String, &'static str) {
+fn failure_message(kind: &str, attempts: u32, max: u32, device_name: &str) -> (String, &'static str) {
     match kind {
         "TIMEOUT" => (
             format!(
@@ -1300,7 +1323,10 @@ fn failure_message(kind: &str, attempts: u32, max: u32) -> (String, &'static str
             "TIMEOUT",
         ),
         "STALL" => (
-            "视频加载中断，自动重连未成功。请检查网络后点击“重试”，或在手机上重新选择“YC台式机”投屏。".into(),
+            format!(
+                "视频加载中断，自动重连未成功。请检查网络后点击“重试”，或在手机上重新选择“{}”投屏。",
+                device_name
+            ),
             "STALL",
         ),
         "EOF" | "WORKER" => (
@@ -1308,7 +1334,10 @@ fn failure_message(kind: &str, attempts: u32, max: u32) -> (String, &'static str
             "WORKER",
         ),
         _ => (
-            "无法播放这个视频。可能是视频链接已失效、需要会员登录，或格式/DRM 保护不受支持。请在手机上重新选择“YC台式机”；若仍失败，可切换清晰度或更换视频。".into(),
+            format!(
+                "无法播放这个视频。可能是视频链接已失效、需要会员登录，或格式/DRM 保护不受支持。请在手机上重新选择“{}”；若仍失败，可切换清晰度或更换视频。",
+                device_name
+            ),
             "PLAYBACK",
         ),
     }

@@ -1,5 +1,5 @@
-//! 配置读写。设备名称不在配置项中：它固定为 `util::DEVICE_NAME`，不可覆盖。
-use crate::util::{APP_ID, DEVICE_NAME};
+//! 配置读写。设备名称（`device_name`）可由用户自由编辑并持久化，默认 `util::DEFAULT_DEVICE_NAME`。
+use crate::util::{normalize_device_name, APP_ID, DEFAULT_DEVICE_NAME};
 use serde_json::{json, Value};
 use std::fs;
 use std::io;
@@ -7,6 +7,8 @@ use std::path::{Path, PathBuf};
 
 #[derive(Clone, Debug)]
 pub struct Config {
+    /// 手机投屏列表中显示的设备名称（1–24 个字符，可在界面或配置文件中修改）。
+    pub device_name: String,
     /// HTTP 服务起始端口；若被占用会顺序尝试后续 20 个端口。
     pub http_port: u16,
     /// SSDP alive 广播间隔（秒）。
@@ -38,6 +40,7 @@ pub struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            device_name: DEFAULT_DEVICE_NAME.to_string(),
             http_port: 39780,
             advertise_interval_secs: 60,
             media_open_timeout_secs: 20,
@@ -94,6 +97,7 @@ impl Config {
             fs::create_dir_all(parent)?;
         }
         let v = json!({
+            "device_name": self.device_name,
             "http_port": self.http_port,
             "advertise_interval_secs": self.advertise_interval_secs,
             "media_open_timeout_secs": self.media_open_timeout_secs,
@@ -116,12 +120,24 @@ impl Config {
 }
 
 fn apply_value(cfg: &mut Config, v: &Value) {
-    // 设备名称固定，若旧配置或手工修改试图写入 device_name/friendly_name，直接忽略并记录。
-    if v.get("device_name").is_some() || v.get("friendly_name").is_some() {
-        crate::logging::warn(&format!(
-            "配置中的设备名称字段已被忽略：设备名称固定为「{}」",
-            DEVICE_NAME
-        ));
+    // 设备名称可自由配置：读取 device_name 并规范化；非法值记录告警并沿用默认值。
+    if let Some(raw) = v.get("device_name") {
+        match raw.as_str() {
+            Some(s) => match normalize_device_name(s) {
+                Ok(name) => cfg.device_name = name,
+                Err(e) => crate::logging::warn(&format!(
+                    "配置中的设备名称无效（{}），已使用默认名称「{}」",
+                    e, DEFAULT_DEVICE_NAME
+                )),
+            },
+            None => crate::logging::warn(&format!(
+                "配置中的 device_name 不是字符串，已使用默认名称「{}」",
+                DEFAULT_DEVICE_NAME
+            )),
+        }
+    }
+    if v.get("friendly_name").is_some() {
+        crate::logging::warn("配置中的 friendly_name 为旧字段，已忽略；请改用 device_name");
     }
     if let Some(x) = v.get("http_port").and_then(Value::as_u64) {
         if (1024..=65535).contains(&x) {
@@ -192,12 +208,27 @@ mod tests {
     use super::*;
 
     #[test]
-    fn device_name_cannot_be_overridden_by_config() {
+    fn device_name_is_configurable_and_normalized() {
         let mut cfg = Config::default();
-        let v = json!({"device_name": "别的名字", "friendly_name": "其他", "http_port": 40000});
+        let v = json!({"device_name": "  客厅  电脑 \n", "http_port": 40000});
         apply_value(&mut cfg, &v);
-        assert_eq!(crate::util::DEVICE_NAME, "YC台式机");
+        assert_eq!(cfg.device_name, "客厅 电脑");
         assert_eq!(cfg.http_port, 40000);
+    }
+
+    #[test]
+    fn invalid_device_name_falls_back_and_keeps_existing() {
+        let mut cfg = Config::default();
+        apply_value(&mut cfg, &json!({"device_name": "   "}));
+        assert_eq!(cfg.device_name, DEFAULT_DEVICE_NAME);
+        let too_long = "名".repeat(crate::util::MAX_DEVICE_NAME_CHARS + 1);
+        apply_value(&mut cfg, &json!({"device_name": too_long}));
+        assert_eq!(cfg.device_name, DEFAULT_DEVICE_NAME);
+        apply_value(&mut cfg, &json!({"device_name": "书房盒子"}));
+        assert_eq!(cfg.device_name, "书房盒子");
+        // 旧字段 friendly_name 不再生效
+        apply_value(&mut cfg, &json!({"friendly_name": "ABC"}));
+        assert_eq!(cfg.device_name, "书房盒子");
     }
 
     #[test]

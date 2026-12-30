@@ -1,6 +1,6 @@
 //! 主窗口自绘：布局计算、GDI 双缓冲绘制与命中测试。
 use crate::controller::{Phase, Snapshot};
-use crate::util::{format_clock, one_line, truncate_chars, DEVICE_NAME};
+use crate::util::{format_clock, one_line, truncate_chars, APP_NAME};
 use crate::win_ui::{main_hwnd, HitId, Runtime, Ui};
 use std::sync::Arc;
 use windows_sys::Win32::Foundation::*;
@@ -57,6 +57,8 @@ pub struct Layout {
     pub btn_mute: RECT,
     pub btn_full: RECT,
     pub btn_retry: RECT,
+    /// 侧栏卡片「修改名称」按钮（无侧栏或全屏时为零矩形）。
+    pub rename_btn: RECT,
 }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
@@ -89,6 +91,7 @@ impl Layout {
         shift_rect(&mut self.btn_mute, dx, dy);
         shift_rect(&mut self.btn_full, dx, dy);
         shift_rect(&mut self.btn_retry, dx, dy);
+        shift_rect(&mut self.rename_btn, dx, dy);
         if let Some(s) = &mut self.sidebar {
             shift_rect(s, dx, dy);
         }
@@ -164,6 +167,7 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
             btn_mute,
             btn_full,
             btn_retry,
+            rename_btn: rc(0, 0, 0, 0),
         };
     }
 
@@ -219,6 +223,10 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
     let cx = (stage.left + stage.right) / 2;
     let cy = (stage.top + stage.bottom) / 2;
     let btn_retry = rc(cx - px(56.0, s), cy + px(72.0, s), cx + px(56.0, s), cy + px(110.0, s));
+    let rename_btn = match sidebar {
+        Some(side) => rename_btn_rect(side, s),
+        None => rc(0, 0, 0, 0),
+    };
     let _ = snap;
     Layout {
         s,
@@ -242,7 +250,16 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
         btn_mute,
         btn_full,
         btn_retry,
+        rename_btn,
     }
+}
+
+/// 侧栏「设备信息」卡片里「修改名称」按钮的位置（与 paint_sidebar 共用）。
+fn rename_btn_rect(side: RECT, s: f32) -> RECT {
+    let card1 = rc(side.left, side.top, side.right, side.top + px(186.0, s));
+    let bw = px(76.0, s);
+    let bh = px(26.0, s);
+    rc(card1.right - px(14.0, s) - bw, card1.top + px(20.0, s), card1.right - px(14.0, s), card1.top + px(20.0, s) + bh)
 }
 
 pub fn seekable(snap: &Snapshot) -> bool {
@@ -263,6 +280,9 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool {
 }
 
 pub fn hit_test(l: &Layout, snap: &Snapshot, x: i32, y: i32) -> HitId {
+    if inside(&l.rename_btn, x, y) {
+        return HitId::Rename;
+    }
     if inside(&l.btn_play, x, y) && play_clickable(snap) {
         return HitId::Play;
     }
@@ -744,11 +764,19 @@ unsafe fn paint_header(hdc: HDC, _rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
         let _ = DrawIconEx(hdc, m, (hh - icon_sz) / 2, ui.app_icon as HICON, icon_sz, icon_sz, 0, std::ptr::null_mut(), DI_NORMAL);
     }
     let bx = m + px(42.0, s);
-    let brand = "YC 投屏";
-    draw_text_aligned(ui, hdc, brand, rc(bx, 0, bx + px(92.0, s), hh), fs(19.0, s), 800, TEXT, 0);
-    let bw = measure_text(ui, hdc, brand, fs(19.0, s), 800);
-    let sx = bx + bw + px(12.0, s);
-    draw_text_aligned(ui, hdc, "DLNA 投屏接收端", rc(sx, 0, sx + px(150.0, s), hh), fs(11.5, s), 500, SUB, 0);
+    let brand = APP_NAME;
+    let brand_px = fs(16.5, s);
+    let bw = measure_text(ui, hdc, brand, brand_px, 800);
+    let status_area = px(150.0, s);
+    let brand_right = (bx + bw).min(l.cw - m - status_area);
+    draw_text_aligned(ui, hdc, brand, rc(bx, 0, brand_right, hh), brand_px, 800, TEXT, 0);
+    if brand_right >= bx + bw {
+        let sx = bx + bw + px(12.0, s);
+        let sub_right = l.cw - m - status_area;
+        if sub_right - sx > px(60.0, s) {
+            draw_text_aligned(ui, hdc, "DLNA 投屏接收端", rc(sx, 0, sub_right, hh), fs(11.5, s), 500, SUB, 0);
+        }
+    }
 
     let (label, bg, fg, dot) = status_style(snap);
     let tp = fs(12.5, s);
@@ -773,14 +801,24 @@ unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     fill_round(hdc, card1, card_r, CARD);
     stroke_round(hdc, card1, card_r, BORDER, 1);
     draw_text_aligned(ui, hdc, "本机设备名称", rc(x, card1.top + px(13.0, s), x + w, card1.top + px(32.0, s)), fs(12.0, s), 500, SUB, 0);
-    draw_text_aligned(ui, hdc, DEVICE_NAME, rc(x, card1.top + px(33.0, s), x + w - px(66.0, s), card1.top + px(64.0, s)), fs(22.0, s), 800, TEXT, 0);
-    let tag = "固定名称";
-    let tag_px = fs(11.0, s);
-    let tag_w = measure_text(ui, hdc, tag, tag_px, 700) + px(16.0, s);
-    let tag_r = rc(card1.right - px(14.0, s) - tag_w, card1.top + px(22.0, s), card1.right - px(14.0, s), card1.top + px(44.0, s));
-    fill_round(hdc, tag_r, (tag_r.bottom - tag_r.top) / 2, 0xDCFCE7);
-    draw_text_aligned(ui, hdc, tag, tag_r, tag_px, 700, GREEN_D, 1);
-    draw_text_aligned(ui, hdc, "手机投屏列表中显示这个名字", rc(x, card1.top + px(68.0, s), x + w, card1.top + px(88.0, s)), fs(11.5, s), 500, SUB, 0);
+    let rename_btn = rename_btn_rect(side, s);
+    let name_right = rename_btn.left - px(8.0, s);
+    draw_text_aligned(ui, hdc, &snap.config.device_name, rc(x, card1.top + px(33.0, s), name_right, card1.top + px(64.0, s)), fs(22.0, s), 800, TEXT, 0);
+    let rename_hover = ui.hover == HitId::Rename;
+    let rr = (rename_btn.bottom - rename_btn.top) / 2;
+    fill_round(hdc, rename_btn, rr, if rename_hover { ACCENT_L } else { SOFT });
+    stroke_round(hdc, rename_btn, rr, if rename_hover { ACCENT } else { BORDER }, 1);
+    draw_text_aligned(
+        ui,
+        hdc,
+        "修改名称",
+        rename_btn,
+        fs(11.5, s),
+        700,
+        if rename_hover { ACCENT_D } else { ACCENT },
+        1,
+    );
+    draw_text_aligned(ui, hdc, "手机投屏列表中显示这个名字，可随时修改", rc(x, card1.top + px(68.0, s), x + w, card1.top + px(88.0, s)), fs(11.5, s), 500, SUB, 0);
     fill_rect(hdc, rc(x, card1.top + px(94.0, s), x + w, card1.top + px(95.0, s)), BORDER);
     let row_px = fs(12.5, s);
     let row_h = px(23.0, s);
@@ -808,14 +846,16 @@ unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     fill_round(hdc, card2, card_r, CARD);
     stroke_round(hdc, card2, card_r, BORDER, 1);
     draw_text_aligned(ui, hdc, "如何投屏", rc(x, card2.top + px(13.0, s), x + w, card2.top + px(36.0, s)), fs(14.5, s), 700, TEXT, 0);
+    let step3 = format!("在列表中选择「{}」", snap.config.device_name);
     let steps = [
-        ("1", "手机与电脑连接同一个 Wi‑Fi", false),
-        ("2", "打开视频 App，点「TV / 投屏」", false),
-        ("3", "在列表中选择「YC台式机」", true),
+        ("1", "手机与电脑连接同一个 Wi‑Fi".to_string(), false),
+        ("2", "打开视频 App，点「TV / 投屏」".to_string(), false),
+        ("3", step3, true),
     ];
     let mut sy = card2.top + px(44.0, s);
     let step_h = px(27.0, s);
-    for (num, text, hot) in steps {
+    for (num, text, hot) in &steps {
+        let hot = *hot;
         let cr = px(9.0, s).max(7);
         let ccy = sy + step_h / 2;
         fill_ellipse(hdc, x + cr, ccy, cr, cr, if hot { ACCENT } else { ACCENT_L });
@@ -877,7 +917,7 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
             draw_text_aligned(
                 ui,
                 hdc,
-                "也可在手机上重新选择「YC台式机」",
+                &format!("也可在手机上重新选择「{}」", snap.config.device_name),
                 rc(st.left, l.btn_retry.bottom + px(10.0, s), st.right, l.btn_retry.bottom + px(32.0, s)),
                 fs(12.0, s),
                 500,
@@ -906,7 +946,7 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
             draw_text_aligned(
                 ui,
                 hdc,
-                "点击下方「重播」，或在手机上重新选择「YC台式机」",
+                &format!("点击下方「重播」，或在手机上重新选择「{}」", snap.config.device_name),
                 rc(st.left + px(12.0, s), cy + px(46.0, s), st.right - px(12.0, s), cy + px(68.0, s)),
                 fs(12.0, s),
                 500,
@@ -928,14 +968,14 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                     0xCBD5E1,
                     1,
                 );
-                let chip_text = "在视频 App 点「TV / 投屏」→ 选择「YC台式机」";
+                let chip_text = format!("在视频 App 点「TV / 投屏」→ 选择「{}」", snap.config.device_name);
                 let cp = fs(13.5, s);
-                let tw = measure_text(ui, hdc, chip_text, cp, 700);
+                let tw = measure_text(ui, hdc, &chip_text, cp, 700);
                 let chip_w = (tw + px(36.0, s)).min(sw - px(28.0, s));
                 let chip = rc(cx - chip_w / 2, cy + px(40.0, s), cx + chip_w / 2, cy + px(74.0, s));
                 fill_round(hdc, chip, (chip.bottom - chip.top) / 2, 0x1E3A8A);
                 stroke_round(hdc, chip, (chip.bottom - chip.top) / 2, 0x3B82F6, 1);
-                draw_text_aligned(ui, hdc, chip_text, rc(chip.left + px(10.0, s), chip.top, chip.right - px(10.0, s), chip.bottom), cp, 700, 0xE0F2FE, 1);
+                draw_text_aligned(ui, hdc, &chip_text, rc(chip.left + px(10.0, s), chip.top, chip.right - px(10.0, s), chip.bottom), cp, 700, 0xE0F2FE, 1);
                 draw_text_aligned(
                     ui,
                     hdc,

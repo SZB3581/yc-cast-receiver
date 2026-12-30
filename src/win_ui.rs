@@ -4,7 +4,7 @@ use crate::controller::{
     Controller, Phase, Snapshot, WM_APP_ENSURE_RENDER, WM_APP_OPEN_CONFIG, WM_APP_OPEN_LOGS, WM_APP_SHOW, WM_APP_STATE,
     WM_APP_TRAY,
 };
-use crate::util::{one_line, DEVICE_NAME};
+use crate::util::{one_line, APP_NAME, DEFAULT_DEVICE_NAME, MAX_DEVICE_NAME_CHARS};
 use std::collections::HashMap;
 use std::ffi::c_void;
 use std::mem::size_of;
@@ -15,13 +15,15 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateSolidBrush, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, ReleaseDC, ScreenToClient, ValidateRect, LOGPIXELSX,
-    MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    CreateFontW, CreateSolidBrush, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
+    ReleaseDC, ScreenToClient, SelectObject, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows_sys::Win32::UI::Controls::WM_MOUSELEAVE;
+use windows_sys::Win32::UI::Controls::{EM_SETSEL, EM_SETLIMITTEXT, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_ESCAPE, VK_F11, VK_SPACE, TME_LEAVE, TRACKMOUSEEVENT,
+    EnableWindow, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_ESCAPE, VK_F11, VK_SPACE, TME_LEAVE,
+    TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -48,6 +50,7 @@ pub enum HitId {
     Retry,
     Progress,
     Volume,
+    Rename,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -87,6 +90,7 @@ pub struct Ui {
     pub video_shown: bool,
     pub dpi_scale: f32,
     pub last_render_needed: bool,
+    pub last_title: String,
 }
 
 // 仅主线程访问；Mutex 用于从全局安全取得。
@@ -142,6 +146,7 @@ impl Runtime {
                 video_shown: false,
                 dpi_scale: scale,
                 last_render_needed: false,
+                last_title: String::new(),
             }),
             data_dir,
             exe_path,
@@ -256,8 +261,8 @@ where
                 show_ui_locked(hwnd, &mut ui, &rt);
             }
             if rt.first_run {
-                let info = format!("已后台运行。手机投屏列表中选择「{}」", DEVICE_NAME);
-                balloon_locked(hwnd, &mut ui, "YC 投屏已就绪", &info, true);
+                let info = format!("已后台运行。手机投屏列表中选择「{}」", rt.ctrl.device_name());
+                balloon_locked(hwnd, &mut ui, &format!("{} 已就绪", APP_NAME), &info, true);
             }
         }
     }
@@ -340,7 +345,8 @@ unsafe fn create_windows(rt: &Arc<Runtime>) -> Result<(), String> {
     let _ = RegisterClassExW(&owc);
 
     let rect = compute_initial_rect(rt.ui.lock().unwrap().dpi_scale);
-    let title = wide(&format!("YC投屏接收端 — {}", DEVICE_NAME));
+    let title_text = format!("{} — {}", APP_NAME, rt.ctrl.device_name());
+    let title = wide(&title_text);
     let hwnd = CreateWindowExW(
         WS_EX_APPWINDOW,
         cls_name.as_ptr(),
@@ -405,6 +411,7 @@ unsafe fn create_windows(rt: &Arc<Runtime>) -> Result<(), String> {
         let mut ui = rt.ui.lock().unwrap();
         ui.app_icon = app_icon;
         ui.tray_icon = load_icon_file(32);
+        ui.last_title = title_text;
     }
     Ok(())
 }
@@ -481,21 +488,22 @@ unsafe fn remove_tray(hwnd: HWND, ui: &mut Ui) {
 }
 
 pub fn make_tray_tip(s: &Snapshot) -> String {
+    let dn = s.config.device_name.as_str();
     let base = match s.phase {
         Phase::Idle => {
             if s.uri.is_empty() {
-                format!("{} · 等待手机投屏", DEVICE_NAME)
+                format!("{} · 等待手机投屏", dn)
             } else {
-                format!("{} · 已停止，等待播放", DEVICE_NAME)
+                format!("{} · 已停止，等待播放", dn)
             }
         }
-        Phase::Connecting => format!("{} · {}", DEVICE_NAME, s.detail),
-        Phase::Playing => format!("{} · 正在投屏：{}", DEVICE_NAME, s.title),
-        Phase::Buffering => format!("{} · {}", DEVICE_NAME, s.detail),
-        Phase::Paused => format!("{} · 已暂停：{}", DEVICE_NAME, s.title),
-        Phase::Reconnecting => format!("{} · {}", DEVICE_NAME, s.detail),
-        Phase::Error => format!("{} · 播放遇到问题，点击托盘图标查看", DEVICE_NAME),
-        Phase::Ended => format!("{} · 播放结束", DEVICE_NAME),
+        Phase::Connecting => format!("{} · {}", dn, s.detail),
+        Phase::Playing => format!("{} · 正在投屏：{}", dn, s.title),
+        Phase::Buffering => format!("{} · {}", dn, s.detail),
+        Phase::Paused => format!("{} · 已暂停：{}", dn, s.title),
+        Phase::Reconnecting => format!("{} · {}", dn, s.detail),
+        Phase::Error => format!("{} · 播放遇到问题，点击托盘图标查看", dn),
+        Phase::Ended => format!("{} · 播放结束", dn),
     };
     one_line(&base, 120)
 }
@@ -517,7 +525,7 @@ fn phase_label(s: &Snapshot) -> &'static str {
 
 fn snapshot_sig(s: &Snapshot, ui: &Ui) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.phase.as_str(),
         s.transport,
         s.detail,
@@ -527,6 +535,7 @@ fn snapshot_sig(s: &Snapshot, ui: &Ui) -> String {
         s.error.as_deref().unwrap_or(""),
         s.volume,
         s.mute as u8,
+        s.config.device_name,
         s.config.reconnect_enabled as u8,
         s.config.hardware_decode as u8,
         ui.fullscreen as u8,
@@ -829,8 +838,8 @@ unsafe fn hide_ui_to_tray_locked(hwnd: HWND, ui: &mut Ui, rt: &Arc<Runtime>) {
     }
     if !ui.hide_balloon_shown {
         ui.hide_balloon_shown = true;
-        let info = format!("仍在后台运行。点击托盘图标可重新打开；手机投屏列表中选择「{}」", DEVICE_NAME);
-        balloon_locked(hwnd, ui, "YC 投屏已最小化到托盘", &info, true);
+        let info = format!("仍在后台运行。点击托盘图标可重新打开；手机投屏列表中选择「{}」", rt.ctrl.device_name());
+        balloon_locked(hwnd, ui, &format!("{} 已最小化到托盘", APP_NAME), &info, true);
     }
 }
 
@@ -936,6 +945,8 @@ unsafe fn show_tray_menu(hwnd: HWND, rt: &Arc<Runtime>) {
     append_item(menu, MF_STRING | if s.config.auto_start { MF_CHECKED } else { 0 }, 111, "开机自动启动");
     append_item(menu, MF_STRING | if s.config.hardware_decode { MF_CHECKED } else { 0 }, 112, "硬件解码加速");
     append_item(menu, MF_SEPARATOR, 0, "");
+    append_item(menu, MF_STRING, 113, "修改投屏显示名称…");
+    append_item(menu, MF_SEPARATOR, 0, "");
     append_item(menu, MF_STRING, 120, "打开配置文件夹");
     append_item(menu, MF_STRING, 121, "查看运行日志");
     append_item(menu, MF_SEPARATOR, 0, "");
@@ -1022,6 +1033,9 @@ pub unsafe fn apply_command(hwnd: HWND, rt: &Arc<Runtime>, cmd: u32) {
             let _ = changed;
             tick(hwnd, rt);
         }
+        113 => {
+            open_rename_dialog(hwnd, rt);
+        }
         120 => {
             let _ = std::fs::create_dir_all(&rt.data_dir);
             open_path(&rt.data_dir);
@@ -1040,6 +1054,253 @@ pub unsafe fn apply_command(hwnd: HWND, rt: &Arc<Runtime>, cmd: u32) {
             DestroyWindow(hwnd);
         }
         _ => {}
+    }
+}
+
+// ---------------- 修改投屏显示名称对话框 ----------------
+
+const RENAME_CLASS: &str = "YCCastRenameDlg";
+const ID_RENAME_EDIT: i32 = 2101;
+const ID_RENAME_ERR: i32 = 2102;
+const ID_RENAME_RESET: usize = 2103;
+const ID_RENAME_SAVE: usize = 1;
+const ID_RENAME_CANCEL: usize = 2;
+
+struct RenameCtx {
+    edit: HWND,
+    err: HWND,
+    font: *mut c_void,
+}
+
+unsafe fn set_ctl_text(hwnd: HWND, text: &str) {
+    let w = wide(text);
+    SetWindowTextW(hwnd, w.as_ptr());
+}
+
+unsafe fn get_ctl_text(hwnd: HWND) -> String {
+    let n = GetWindowTextLengthW(hwnd).max(0) as usize;
+    let mut buf = vec![0u16; n + 2];
+    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    String::from_utf16_lossy(&buf[..got.max(0) as usize])
+}
+
+/// 打开「修改投屏显示名称」模态对话框。保存后立即写入配置并刷新界面/托盘/窗口标题，
+/// UPnP 设备描述（friendlyName）对新请求同步返回新名称，无需重启。
+unsafe fn open_rename_dialog(owner: HWND, rt: &Arc<Runtime>) {
+    let sc = rt.ui.lock().map(|u| u.dpi_scale).unwrap_or(1.0).clamp(0.8, 2.0);
+    let px = |v: f32| -> i32 { (v * sc).round() as i32 };
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls = wide(RENAME_CLASS);
+    let bg = CreateSolidBrush(0x00FAF6F4);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(rename_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: bg,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    let atom = RegisterClassExW(&wc);
+    if atom == 0 {
+        DeleteObject(bg as HGDIOBJ);
+        if GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return;
+        }
+    }
+    let w = px(484.0);
+    let h = px(300.0);
+    let mut orc: RECT = std::mem::zeroed();
+    if GetWindowRect(owner, &mut orc) == 0 {
+        return;
+    }
+    let x = orc.left + ((orc.right - orc.left) - w) / 2;
+    let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+    let title = wide("修改投屏显示名称");
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE,
+        x.max(0),
+        y.max(0),
+        w,
+        h,
+        owner,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if dlg.is_null() {
+        return;
+    }
+    EnableWindow(owner, 0);
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    let edit = GetDlgItem(dlg, ID_RENAME_EDIT);
+    if !edit.is_null() {
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+    // 模态消息循环：让界面线程继续响应定时器/绘制/状态刷新，同时只允许操作本对话框。
+    let mut msg: MSG = std::mem::zeroed();
+    while IsWindow(dlg) != 0 {
+        let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+        if r <= 0 {
+            if r == 0 {
+                PostQuitMessage(msg.wParam as i32);
+            }
+            break;
+        }
+        if IsDialogMessageW(dlg, &msg) == 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    EnableWindow(owner, 1);
+    SetForegroundWindow(owner);
+    InvalidateRect(owner, std::ptr::null(), 0);
+    tick(owner, rt);
+}
+
+unsafe extern "system" fn rename_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(rt) = GLOBAL.get() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_CREATE => {
+            let sc = rt.ui.lock().map(|u| u.dpi_scale).unwrap_or(1.0).clamp(0.8, 2.0);
+            let px = |v: f32| -> i32 { (v * sc).round() as i32 };
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let mut crc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut crc);
+            let cw = (crc.right - crc.left).max(px(300.0));
+            let ch = (crc.bottom - crc.top).max(px(180.0));
+            let pad = px(22.0);
+            let inner_w = (cw - 2 * pad).max(px(200.0));
+
+            let face = wide("Microsoft YaHei UI");
+            let font = CreateFontW(
+                -px(15.0),
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
+                face.as_ptr(),
+            );
+            let st_static = WS_CHILD | WS_VISIBLE;
+            let st_edit = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ((ES_AUTOHSCROLL | ES_LEFT) as u32);
+            let st_btn = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+            let mut mk = |class: &str, text: &str, style: u32, x: i32, y: i32, ww: i32, hh: i32, id: i32| -> HWND {
+                let c = wide(class);
+                let t = wide(text);
+                let h = CreateWindowExW(
+                    0,
+                    c.as_ptr(),
+                    t.as_ptr(),
+                    style,
+                    x,
+                    y,
+                    ww,
+                    hh,
+                    hwnd,
+                    id as usize as *mut c_void,
+                    hinst,
+                    std::ptr::null(),
+                );
+                if !h.is_null() {
+                    SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
+                }
+                h
+            };
+            mk("STATIC", "手机投屏列表中显示的设备名称：", st_static, pad, px(16.0), inner_w, px(22.0), 0);
+            let cur = rt.ctrl.device_name();
+            let edit = mk("EDIT", &cur, st_edit, pad, px(42.0), inner_w, px(30.0), ID_RENAME_EDIT);
+            let hint = format!(
+                "支持 1–{} 个字符，保存后立即生效；手机刷新或重新搜索投屏列表即可看到新名称。",
+                MAX_DEVICE_NAME_CHARS
+            );
+            mk("STATIC", &hint, st_static, pad, px(80.0), inner_w, px(38.0), 0);
+            let err = mk("STATIC", "", st_static, pad, px(120.0), inner_w, px(20.0), ID_RENAME_ERR);
+            let by = ch - px(46.0);
+            let bw = px(96.0);
+            let bh = px(30.0);
+            mk("BUTTON", "恢复默认", st_btn | (BS_PUSHBUTTON as u32), pad, by, bw, bh, ID_RENAME_RESET as i32);
+            let save_x = cw - pad - bw;
+            let cancel_x = save_x - px(10.0) - bw;
+            mk("BUTTON", "取消", st_btn | (BS_PUSHBUTTON as u32), cancel_x, by, bw, bh, ID_RENAME_CANCEL as i32);
+            mk("BUTTON", "保存", st_btn | (BS_DEFPUSHBUTTON as u32), save_x, by, bw, bh, ID_RENAME_SAVE as i32);
+            if !edit.is_null() {
+                SendMessageW(edit, EM_SETLIMITTEXT, MAX_DEVICE_NAME_CHARS, 0);
+            }
+            let ctx = Box::new(RenameCtx { edit, err, font });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as usize;
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameCtx;
+            let ctx = if ptr.is_null() { None } else { Some(&*ptr) };
+            match id {
+                ID_RENAME_SAVE => {
+                    if let Some(c) = ctx {
+                        let text = get_ctl_text(c.edit);
+                        match rt.ctrl.set_device_name(&text) {
+                            Ok(_) => {
+                                DestroyWindow(hwnd);
+                            }
+                            Err(e) => {
+                                set_ctl_text(c.err, &format!("无法保存：{}", e));
+                                SetFocus(c.edit);
+                                SendMessageW(c.edit, EM_SETSEL, 0, -1);
+                            }
+                        }
+                    }
+                    0
+                }
+                ID_RENAME_CANCEL => {
+                    DestroyWindow(hwnd);
+                    0
+                }
+                ID_RENAME_RESET => {
+                    if let Some(c) = ctx {
+                        set_ctl_text(c.edit, DEFAULT_DEVICE_NAME);
+                        set_ctl_text(c.err, "");
+                        SetFocus(c.edit);
+                        SendMessageW(c.edit, EM_SETSEL, 0, -1);
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut RenameCtx;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let ctx = Box::from_raw(ptr);
+                DeleteObject(ctx.font as HGDIOBJ);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
     }
 }
 
@@ -1080,11 +1341,17 @@ pub unsafe fn tick(hwnd: HWND, rt: &Arc<Runtime>) {
         update_fs_controls_locked(hwnd, &mut ui);
     }
     sync_visibility_locked(hwnd, &mut ui, &snap);
+    let title_text = format!("{} — {}", APP_NAME, snap.config.device_name);
+    if ui.last_title != title_text {
+        ui.last_title = title_text.clone();
+        let tw = wide(&title_text);
+        SetWindowTextW(hwnd, tw.as_ptr());
+    }
     let tip = make_tray_tip(&snap);
     update_tray_tip(hwnd, &mut ui, &tip);
     if snap.phase == Phase::Error && ui.last_phase != Phase::Error && !ui.user_visible {
         let info = snap.error.clone().unwrap_or_else(|| "播放遇到问题".into());
-        balloon_locked(hwnd, &mut ui, "YC 投屏：播放遇到问题", &one_line(&info, 180), false);
+        balloon_locked(hwnd, &mut ui, &format!("{}：播放遇到问题", APP_NAME), &one_line(&info, 180), false);
     }
     ui.last_phase = snap.phase;
     update_video_host(hwnd, &mut ui, &snap);
@@ -1212,6 +1479,11 @@ unsafe fn handle_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
         }
         HitId::Full => {
             toggle_fullscreen_locked(hwnd, &mut ui);
+        }
+        HitId::Rename => {
+            drop(ui);
+            open_rename_dialog(hwnd, rt);
+            return;
         }
         HitId::Progress => {
             if seekable(&snap) {
@@ -1532,7 +1804,7 @@ pub fn log_startup_info(rt: &Arc<Runtime>) {
     crate::log_info!(
         "服务端口={} 设备名={} 自动重连={} 硬解={} 缓存={}ms",
         s.http_port,
-        DEVICE_NAME,
+        s.config.device_name,
         s.config.reconnect_enabled,
         s.config.hardware_decode,
         s.config.network_caching_ms

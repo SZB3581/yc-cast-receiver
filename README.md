@@ -1,9 +1,9 @@
 <div align="center">
-<img src="assets/app.png" width="96" alt="YC投屏接收端">
+<img src="assets/app.png" width="96" alt="PC、工控机、服务器端投屏工具-rust编写">
 
-# YC投屏接收端 · YCCastReceiver
+# PC、工控机、服务器端投屏工具-rust编写 · YCCastReceiver
 
-**极致性能、不打扰的 Windows 原生 DLNA 投屏接收端。**
+**极致性能、不打扰的 Windows 原生 DLNA 投屏接收端 —— 面向 PC、工控机、服务器场景。**
 
 0.8 MB 单文件 · 启动约 86 ms 就绪 · 空闲 11 MB 内存 / 0.08% CPU · 无弹窗、无广告、不抢焦点、无后台干扰
 
@@ -15,13 +15,13 @@
 [![Fullscreen](https://img.shields.io/badge/fullscreen%20UI-24%2F24%20PASS-success)](#实测数据)
 [![License](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
 
-[下载安装包](https://github.com/SZB3581/yc-cast-receiver/releases/latest) · [完整使用手册](docs/README.md) · [配置说明](docs/CONFIG.md)
+[下载安装包](https://github.com/SZB3581/yc-cast-receiver/releases/latest) · [完整使用手册](docs/README.md) · [配置说明](docs/CONFIG.md) · [上架与收费说明](docs/LISTING.md)
 
 </div>
 
 ---
 
-手机视频 App 点「TV / 投屏」，在设备列表里选中 **「YC台式机」**，视频的画面和声音就投到电脑上播放。软件实现标准 **DLNA / UPnP MediaRenderer**（AVTransport + RenderingControl + ConnectionManager + SSDP + GENA），用 **Rust 直接调 Win32 API** 写成：只有一个 0.8 MB 的 exe，没有浏览器内核、没有运行时、没有服务、没有驱动。
+手机视频 App 点「TV / 投屏」，在设备列表里选中 **「PC投屏工具」**（默认显示名称，可在主界面「修改名称」或托盘菜单「修改投屏显示名称…」改成自己喜欢的名字，如「会议室大屏」「工控机 01」），视频的画面和声音就投到电脑上播放。软件实现标准 **DLNA / UPnP MediaRenderer**（AVTransport + RenderingControl + ConnectionManager + SSDP + GENA），用 **Rust 直接调 Win32 API** 写成：只有一个 0.8 MB 的 exe，没有浏览器内核、没有运行时、没有服务、没有驱动。
 
 ## 两大卖点
 
@@ -53,7 +53,7 @@
 
 | 指标 | 实测值 |
 | --- | --- |
-| 主程序体积 | 833,536 字节（约 0.8 MB，已 strip） |
+| 主程序体积 | 846,336 字节（约 0.8 MB，已 strip） |
 | 启动 → HTTP 就绪 | 约 86 ms |
 | 启动 → SSDP 就绪 | 约 87 ms |
 | 空闲内存（启动 3 s 后） | 工作集 11.0 MB / 私有 3.2 MB |
@@ -63,8 +63,9 @@
 | 播放时内存（父 + VLC 子进程） | 12.3 MB + 103.4 MB ≈ 116 MB |
 | 播放 CPU（640×360 H.264 + AAC，硬解） | 约 3.0% 单核（子进程） |
 | 停止 1.5 s 后 | 子进程退出，父进程回落约 12.3 MB / 3.5 MB 私有 |
-| 安装包 | 约 31.4 MB（lzma2 压缩，内含便携 VLC） |
+| 安装包 | 约 31 MB（lzma2 压缩，内含便携 VLC），文件名 `PCCastTool-Rust-Setup-1.1.0.exe` |
 | 端到端黑盒验收 | **23 / 23 PASS** |
+| 设备名称自定义（改名 / 校验 / 持久化 / 即时生效） | **12 / 12 PASS** |
 | 全屏交互测试 | **24 / 24 PASS** |
 | 播放收起与关闭稳定性 | **37 / 37 PASS** |
 | 安装 → 使用 → 卸载全流程 | 通过（正常流程无错误弹窗，清理完整） |
@@ -75,7 +76,7 @@
 | --- | --- |
 | <img src="docs/screenshots/idle.png" width="420" alt="空闲界面"> | <img src="docs/screenshots/playing.png" width="420" alt="播放界面"> |
 
-界面只有一屏：连接状态、设备名「YC台式机」、投屏三步指引、进度条和播放控制。支持 `F11` 全屏、`Esc` 退出全屏、`空格` 播放/暂停；关闭按钮只是隐藏到托盘。**平时你根本看不到它。**
+界面只有一屏：连接状态、设备名「PC投屏工具」（默认，可点右侧「修改名称」随时修改）、投屏三步指引、进度条和播放控制。支持 `F11` 全屏、`Esc` 退出全屏、`空格` 播放/暂停；关闭按钮只是隐藏到托盘。**平时你根本看不到它。**
 
 **全屏交互（参考抖音电脑版）**：投屏播放一开始就**自动进入真全屏**——画面铺满整个显示器，不保留底部控制区占位；全屏默认只显示画面，**移动鼠标时才浮出底部控制栏，鼠标静止 3 秒自动隐藏**（`FS_IDLE_HIDE_MS = 3000`）。中途 `Esc` / `F11` /「退出全屏」回到窗口播放后，本次播放不再自动全屏；**播放结束或停止播放后自动退出全屏并完全收起回托盘待机**（无论投屏前主窗口是否打开，都不保留黑屏/黑框/空窗口，不置顶、不抢焦点）。关闭按钮与拖动进度/音量均已消除同步消息重入死锁，关闭及时完成、界面不卡死；主进程异常退出时由 Job 对象自动回收播放子进程，不留孤儿窗口。由 `tests/test_fullscreen_ui.py`（24/24）与 `tests/test_playback_cleanup.py`（37/37）用 Win32 API 逐项断言。
 
@@ -83,12 +84,12 @@
 
 ### 1. 安装
 
-到 [Releases](https://github.com/SZB3581/yc-cast-receiver/releases/latest) 下载 `YCCastReceiver-Setup-1.0.0.exe` 双击安装（需要管理员权限，用于写入 `Program Files` 与添加防火墙规则）。安装完即写入当前用户自启项，并默认放行专用/域网络防火墙；之后每次登录 Windows 它都自动在后台待命。
+到 [Releases](https://github.com/SZB3581/yc-cast-receiver/releases/latest) 下载 `PCCastTool-Rust-Setup-1.1.0.exe` 双击安装（需要管理员权限，用于写入 `Program Files` 与添加防火墙规则）。安装完即写入当前用户自启项，并默认放行专用/域网络防火墙；之后每次登录 Windows 它都自动在后台待命。
 
 静默安装：
 
 ```bat
-YCCastReceiver-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\YCCastReceiver" /LOG="%TEMP%\yccast_setup.log"
+PCCastTool-Rust-Setup-1.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\YCCastReceiver" /LOG="%TEMP%\yccast_setup.log"
 ```
 
 安装器基于 Inno Setup 7.1.1 打包；在 Windows 10 1607 上保持 32 位安装模式，规避该版本 64 位模式的 `CreateProcess 错误 87`。**无需单独安装 VLC、.NET 或 VC 运行库。**
@@ -97,7 +98,7 @@ YCCastReceiver-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:
 
 1. 手机和电脑连接**同一个 Wi‑Fi / 局域网**（路由器不要开 AP 隔离 / 访客隔离）。
 2. 手机打开视频 App 播放任意视频，点播放器上的 **TV / 投屏**。
-3. 在设备列表里选择 **「YC台式机」** ——电脑立即开始播放画面和声音，并自动进入真全屏。
+3. 在设备列表里选择 **「PC投屏工具」**（或你改过的名字）——电脑立即开始播放画面和声音，并自动进入真全屏。
 
 需要手动控制时，点任务栏右下角托盘图标打开主界面：暂停/继续、停止、拖动进度、音量、静音、全屏、重试。
 
@@ -105,7 +106,7 @@ YCCastReceiver-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:
 
 ### 3. 卸载
 
-开始菜单 →「YC投屏接收端」→「卸载 YC投屏接收端」，或「设置 → 应用」。卸载会结束进程并清掉程序目录、开始菜单、自启项、防火墙规则；`%APPDATA%\YCCastReceiver`（配置与日志）按设计保留。
+开始菜单 →「PC、工控机、服务器端投屏工具-rust编写」→「卸载 PC、工控机、服务器端投屏工具-rust编写」，或「设置 → 应用」。卸载会结束进程并清掉程序目录、开始菜单、自启项、防火墙规则；`%APPDATA%\YCCastReceiver`（配置与日志）按设计保留。
 
 ## 功能一览
 
@@ -113,10 +114,10 @@ YCCastReceiver-Setup-1.0.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:
 - 播控：播放 / 暂停 / 继续 / 停止 / 拖动进度（`Seek`）/ 音量 / 静音 / 重试；UPnP 标准错误码（401 / 402 / 701 / 710 / 711 / 714 / 720）
 - 音视频同步由 libVLC 统一解复用、解码与输出；硬解默认开启（`--avcodec-hw=any`），失败由 VLC 回退软解；启用 `--drop-late-frames` / `--skip-frames` 防积压
 - 断线自动重连：首帧超时、卡顿无进展、播放进程异常退出、点播流异常提前结束均触发重连；从断点续播，按次数退避，耗尽后给出中文失败原因并可在托盘/界面点「重试」
-- 固定设备名 **「YC台式机」**：`src/util.rs` 单一常量，配置里的 `device_name` / `friendly_name` 字段会被忽略并记告警，没有改名入口
+- 可自定义设备名 **「PC投屏工具」**（默认）：主界面点「修改名称」或托盘菜单「修改投屏显示名称…」即可改名（1–24 个字符，去除首尾/多余空白），保存后写入 `config.json`，设备描述 `friendlyName`、窗口标题、托盘提示与界面文案立即同步，无需重启；也可直接编辑 `config.json` 的 `device_name` 字段（旧字段 `friendly_name` 已弃用，出现时记告警并忽略）
 - 多网卡：每张有效 IPv4 网卡各自收发 SSDP，并在各自网卡上通告
 - 回环地址改写：手机误把 `127.0.0.1` / `localhost` 媒体地址发给电脑时，自动改写为手机来源 IP
-- 单实例、开机自启、深色自绘界面、原生托盘菜单（打开界面 / 暂停继续 / 停止 / 重连开关 / 自启开关 / 硬解开关 / 配置目录 / 日志 / 退出）
+- 单实例、开机自启、深色自绘界面、原生托盘菜单（打开界面 / 修改投屏显示名称… / 暂停继续 / 停止 / 重连开关 / 自启开关 / 硬解开关 / 配置目录 / 日志 / 退出）
 - 托盘与主界面全中文提示，含「找不到设备」排障指引
 
 完整协议、端口、配置项与验收清单见 [docs/README.md](docs/README.md) 与 [docs/CONFIG.md](docs/CONFIG.md)。
@@ -176,7 +177,7 @@ cargo build --release --offline
 # 产物：target/release/YCCastReceiver.exe（约 0.8 MB）
 ```
 
-安装包：安装 Inno Setup 7 后执行 `ISCC.exe installer/YCCastReceiver.iss`，输出到 `dist/YCCastReceiver-Setup-1.0.0.exe`。
+安装包：安装 Inno Setup 7 后执行 `ISCC.exe installer/YCCastReceiver.iss`，输出到 `dist/PCCastTool-Rust-Setup-1.1.0.exe`。
 
 测试（Python 3 + Pillow + psutil；命令里的 `192.168.9.102` 是测试机局域网 IP，换成你本机的网卡 IP）：
 
@@ -202,7 +203,11 @@ python tests/test_playback_cleanup.py
 # 6) GENA 事件订阅 / 续订 / 退订
 python tests/test_gena.py
 
-# 7) 资源占用测量（启动耗时 / 空闲内存 / 播放 / 停止回落）
+# 7) 投屏显示名称自定义（配置读取 / 主界面改名对话框 / 即时生效 / 持久化 / 恢复默认）
+python tests/test_device_name.py
+# → 12/12 passed
+
+# 8) 资源占用测量（启动耗时 / 空闲内存 / 播放 / 停止回落）
 python tests/measure.py
 ```
 
@@ -213,8 +218,8 @@ python tests/measure.py
 ```text
 src/
   main.rs           入口：参数解析、单实例互斥、服务启动、看门狗、退出清理
-  util.rs           常量（DEVICE_NAME = "YC台式机"）、XML/URL/时间工具
-  config.rs         配置读写与校验（忽略改名字段）
+  util.rs           常量（APP_NAME、DEFAULT_DEVICE_NAME = "PC投屏工具"、APP_VERSION）、设备名校验、XML/URL/时间工具
+  config.rs         配置读写与校验（含 device_name 设备名，默认 PC投屏工具）
   identity.rs       持久 UUID（设备 UDN）
   autostart.rs      HKCU Run 自启同步
   logging.rs        文件日志与 2 MB 轮转
@@ -231,8 +236,15 @@ docs/               使用手册、配置说明、界面截图
 installer/          Inno Setup 安装脚本
 tests/              黑盒验收、全屏交互、GENA、断线重连、资源测量脚本
 vendor/vlc/         VLC 3.0.24 便携运行时（libvlc.dll、libvlccore.dll、plugins 子集）
-tools/              图标生成脚本
+tools/              图标生成与界面截图脚本（gen_icons.py / capture_screenshots.py）
 ```
+
+## 版本与上架信息
+
+- 当前版本：**v1.1.0**（应用名：PC、工控机、服务器端投屏工具-rust编写；主程序 `YCCastReceiver.exe`；安装包 `PCCastTool-Rust-Setup-1.1.0.exe`）
+- 版本核对：`YCCastReceiver.exe --version > ver.txt`，输出 `PC、工控机、服务器端投屏工具-rust编写 1.1.0`
+- 设备名称：默认 `PC投屏工具`，可自定义（`config.json` → `device_name`，或主界面/托盘改名）
+- 上架与收费说明（收费范围、计费方式、交付内容、额外费用、运行条件、权限与数据用途、更新记录）：见 [docs/LISTING.md](docs/LISTING.md)
 
 ## 许可与第三方组件
 

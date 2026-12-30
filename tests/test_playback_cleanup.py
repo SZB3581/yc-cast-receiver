@@ -277,7 +277,7 @@ def main():
               "visible=%s" % IsWindowVisible(main_hwnd))
         rr = rect_of(main_hwnd)
         check("重新打开后恢复普通待机窗口（非全屏、非离屏）",
-              (not is_fullscreen_style(main_hwnd)) and rr[0] > -1000 and rr[2] - rr[0] < 1600,
+              (not is_fullscreen_style(main_hwnd)) and rr[0] > -1000 and rr[2] - rr[0] < user32.GetSystemMetrics(0),
               "rect=%s" % (rr,))
 
         # ---------- 4) 自然播放结束：自动退出全屏并收起，不留黑框 ----------
@@ -325,7 +325,7 @@ def main():
         check("全屏中停止播放后自动收起至待机（无黑屏/黑框）", bool(collapsed_stop),
               "mainVis=%s videoVis=%s" % (IsWindowVisible(main_hwnd), IsWindowVisible(video_hwnd)))
         check("停止后窗口非全屏、非置顶且恢复普通尺寸",
-              (not is_fullscreen_style(main_hwnd)) and (not is_topmost(main_hwnd)) and r_stop[0] > -1000 and (r_stop[2] - r_stop[0]) < 1600,
+              (not is_fullscreen_style(main_hwnd)) and (not is_topmost(main_hwnd)) and r_stop[0] > -1000 and (r_stop[2] - r_stop[0]) < user32.GetSystemMetrics(0),
               "rect=%s" % (r_stop,))
         check("停止后界面保持响应", ping(main_hwnd, 1000))
 

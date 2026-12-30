@@ -17,7 +17,7 @@ use crate::config::{config_path_in, log_dir_in, Config};
 use crate::controller::Controller;
 use crate::events::EventManager;
 use crate::ssdp::SsdpService;
-use crate::util::{APP_NAME, APP_VERSION, DEVICE_NAME};
+use crate::util::{APP_NAME, APP_VERSION};
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -100,6 +100,8 @@ fn parse_args() -> Args {
 fn main() {
     let args = parse_args();
     if args.version {
+        // 付费上架/发布核对用：输出完整应用名与版本号（GUI 子系统程序在控制台重定向时可见）。
+        println!("{} {}", APP_NAME, APP_VERSION);
         return;
     }
     if args.worker {
@@ -184,10 +186,10 @@ fn run_app(args: Args) -> Result<(), String> {
     let rt = win_ui::Runtime::new(ctrl.clone(), data_dir.clone(), args.show, first_run, local_ip);
 
     crate::log_info!(
-        "{} v{} 启动；设备名固定为「{}」；数据目录={}；端口={}；参数 show={} first_run={} no_autostart={}",
+        "{} v{} 启动；设备名称=「{}」；数据目录={}；端口={}；参数 show={} first_run={} no_autostart={}",
         APP_NAME,
         APP_VERSION,
-        DEVICE_NAME,
+        cfg.device_name,
         data_dir.display(),
         actual_port,
         args.show,
@@ -213,10 +215,9 @@ fn run_app(args: Args) -> Result<(), String> {
     let on_ready = move || {
         // HTTP 服务
         let http_ctrl = ctrl_hook.clone();
-        let http_uuid = uuid_hook.clone();
         thread::Builder::new()
             .name("upnp-http-accept".into())
-            .spawn(move || upnp::serve(listener, http_ctrl, http_uuid))
+            .spawn(move || upnp::serve(listener, http_ctrl))
             .ok();
         // SSDP 发现
         let s = SsdpService::start(actual_port, uuid_hook.clone(), advertise);
@@ -232,7 +233,7 @@ fn run_app(args: Args) -> Result<(), String> {
                 }
             })
             .ok();
-        crate::log_info!("服务已启动，等待手机发现设备「{}」", DEVICE_NAME);
+        crate::log_info!("服务已启动，等待手机发现设备「{}」", ctrl_hook.device_name());
     };
 
     let result = win_ui::run(rt.clone(), on_ready);
