@@ -684,6 +684,145 @@ def test_locked_ui():
         shutil.rmtree(d, ignore_errors=True)
 
 
+
+# ---------------- 顶栏授权徽标（GDI 文本测量，与 ui_paint::measure_text 相同） ----------------
+user32.DrawTextW.argtypes = [wt.HDC, wt.LPCWSTR, ctypes.c_int, ctypes.POINTER(wt.RECT), wt.UINT]
+user32.DrawTextW.restype = ctypes.c_int
+gdi32.CreateFontW.argtypes = [ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_int,
+                              wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.DWORD, wt.LPCWSTR]
+gdi32.CreateFontW.restype = wt.HFONT
+gdi32.SelectObject.argtypes = [wt.HDC, wt.HGDIOBJ]
+gdi32.SelectObject.restype = wt.HGDIOBJ
+gdi32.DeleteObject.argtypes = [wt.HGDIOBJ]
+gdi32.DeleteObject.restype = wt.BOOL
+user32.GetDC.argtypes = [wt.HWND]
+user32.GetDC.restype = wt.HDC
+user32.ReleaseDC.argtypes = [wt.HWND, wt.HDC]
+
+
+def measure_text_px(hwnd, text, font_px, weight):
+    hdc = user32.GetDC(hwnd)
+    font = gdi32.CreateFontW(-int(font_px), 0, 0, 0, int(weight), 0, 0, 0, 1, 0, 0, 5, 0, "Microsoft YaHei UI")
+    old = gdi32.SelectObject(hdc, font)
+    r = wt.RECT(0, 0, 0, 0)
+    user32.DrawTextW(hdc, text, -1, ctypes.byref(r), 0x400 | 0x20 | 0x800)
+    gdi32.SelectObject(hdc, old)
+    gdi32.DeleteObject(font)
+    user32.ReleaseDC(hwnd, hdc)
+    return r.right - r.left
+
+
+def fs(v, s):
+    return max(8, int(math.floor(v * s + 0.5)))
+
+
+def badge_rect(hwnd, s, badge_text, status_label="等待连接"):
+    """与 paint_header 相同的几何：状态胶囊左侧的授权徽标胶囊。"""
+    def px(v):
+        return int(math.floor(v * s + 0.5))
+
+    cr = wt.RECT()
+    user32.GetClientRect(hwnd, ctypes.byref(cr))
+    cw = cr.right - cr.left
+    m = px(20.0)
+    tp = fs(12.0, s)
+    tw = measure_text_px(hwnd, status_label, tp, 600)
+    pill_w = tw + px(40.0)
+    pill_left = cw - m - pill_w
+    bpx = fs(11.5, s)
+    bdw = measure_text_px(hwnd, badge_text, bpx, 600)
+    bpad = px(12.0)
+    bh = px(28.0)
+    bxr = pill_left - px(10.0)
+    bxl = bxr - (bdw + 2 * bpad)
+    return (bxl, (px(60.0) - bh) // 2, bxr, (px(60.0) - bh) // 2 + bh)
+
+
+def static_text(dlg, ctrl_id):
+    h = user32.GetDlgItem(dlg, ctrl_id)
+    return get_text(h) if h else ""
+
+
+def test_badge_click():
+    """普通界面（试用中 / 已授权）点击顶栏授权徽标 → 弹出「本机信息与授权」，可查看机器码并输入授权码。"""
+    today = datetime.date.today()
+    d = fresh("license_badge")
+    port = 39896
+    with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+        json.dump({"device_name": "会议室大屏", "http_port": port}, f, ensure_ascii=False)
+    rc, info, raw = cli_info(d)
+    if not info:
+        check("C0 获取机器码失败", False, raw)
+        return
+    mc = info["machine_code"]
+    good_code = make_code(mc, ymd(today + datetime.timedelta(days=30)))
+    proc = subprocess.Popen(
+        [EXE, "--config-dir", d, "--port", str(port), "--no-autostart", "--show"],
+        cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+    try:
+        main_hwnd = wait_for(lambda: user32.FindWindowW(MAIN_CLASS, None), 8)
+        wait_for(lambda: user32.IsWindowVisible(main_hwnd) != 0, 5)
+        ready = wait_for(lambda: soap("127.0.0.1", port, CMS, "GetProtocolInfo", [])[0] == 200, 6)
+        check("C1 试用中启动：窗口可见且服务可用（GetProtocolInfo 200）", bool(main_hwnd) and bool(ready))
+        time.sleep(0.6)  # 等待首帧绘制写入徽标命中矩形
+        s = dpi_scale()
+        badge_text = "试用剩余 7 天"
+        br = badge_rect(main_hwnd, s, badge_text)
+        click(main_hwnd, br)
+        dlg = wait_for(lambda: user32.FindWindowW(DLG_CLASS, None), 5)
+        check("C1 点击顶栏「试用剩余 7 天」授权徽标弹出本机信息与授权对话框", bool(dlg), "rect=%s" % (br,))
+        if dlg:
+            mc_txt = static_text(dlg, 2203)
+            check("C2 对话框展示本机机器码", mc in mc_txt and "本机机器码" in mc_txt, mc_txt)
+            statics = []
+            for cid in range(2202, 2208):
+                t = static_text(dlg, cid)
+                if t:
+                    statics.append(t)
+            all_txt = " | ".join(statics)
+            check("C2 对话框展示当前授权状态（免费试用中 · 剩余 7 天）", "当前授权状态" in all_txt and "免费试用中" in all_txt and "剩余 7 天" in all_txt, all_txt[:200])
+            check("C2 对话框展示设备名称与软件版本", "会议室大屏" in all_txt and "v1.3.0" in all_txt, all_txt[:200])
+            edit = user32.FindWindowExW(dlg, None, "EDIT", None)
+            check("C2 对话框包含授权码输入框", bool(edit))
+            # 直接在此对话框粘贴授权码激活
+            if edit:
+                set_text(edit, good_code)
+                user32.PostMessageW(dlg, WM_COMMAND, ID_LICENSE_OK, 0)
+                gone = wait_for(lambda: not user32.IsWindow(dlg), 4)
+                check("C3 在徽标弹出的对话框中输入授权码后激活成功并关闭", bool(gone))
+            ok_log = wait_for(lambda: "对话框激活授权成功" in read_log(d), 3)
+            check("C3 日志记录激活成功", ok_log is not None)
+            time.sleep(0.6)
+        # 激活后徽标变为「已授权 · 至 YYYY-MM-DD」，再次点击仍可弹出并显示已授权状态
+        exp_dashed = dashed(ymd(today + datetime.timedelta(days=30)))
+        br2 = badge_rect(main_hwnd, s, "已授权 · 至 %s" % exp_dashed)
+        click(main_hwnd, br2)
+        dlg2 = wait_for(lambda: user32.FindWindowW(DLG_CLASS, None), 5)
+        check("C4 激活后点击「已授权 · 至 日期」徽标再次弹出对话框", bool(dlg2), "rect=%s" % (br2,))
+        if dlg2:
+            txt2 = " | ".join(t for t in (static_text(dlg2, cid) for cid in range(2200, 2210)) if t)
+            check("C4 对话框显示已授权状态与有效期", "已授权" in txt2 and exp_dashed in txt2, txt2[:200])
+            user32.PostMessageW(dlg2, WM_COMMAND, 2, 0)
+            check("C4 取消后对话框关闭且服务保持可用", wait_for(lambda: not user32.IsWindow(dlg2), 3) is not None
+                  and soap("127.0.0.1", port, CMS, "GetProtocolInfo", [])[0] == 200)
+    finally:
+        try:
+            proc.terminate()
+            proc.wait(timeout=4)
+        except Exception:
+            try:
+                proc.kill()
+            except Exception:
+                pass
+        time.sleep(0.3)
+    rc, info2, _ = cli_info(d)
+    check("C5 激活结果持久化（重启后 CLI 读取为 licensed）",
+          rc == 0 and (info2 or {}).get("state") == "licensed" and (info2 or {}).get("active") is True,
+          json.dumps({k: (info2 or {}).get(k) for k in ("state", "active", "licensed_expire")}))
+    shutil.rmtree(d, ignore_errors=True)
+
+
 def main():
     if not os.path.isfile(EXE):
         print("missing exe:", EXE)
@@ -696,6 +835,8 @@ def main():
     test_cli_and_storage()
     print("== B. 锁定态界面 / 门禁 / 一键复制 / 对话框激活 ==", flush=True)
     test_locked_ui()
+    print("== C. 普通界面点击顶栏授权徽标（本机信息与输入授权码） ==", flush=True)
+    test_badge_click()
     passed = sum(results)
     print("\nRESULT: %d/%d passed" % (passed, len(results)))
     return 0 if passed == len(results) else 1

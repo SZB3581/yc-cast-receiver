@@ -972,16 +972,36 @@ unsafe fn paint_header(hdc: HDC, _rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     fill_ellipse(hdc, dot_x, dot_y, r_dot, r_dot, dot);
     draw_text_aligned(ui, hdc, label, rc(pill.left + px(25.0, s), pill.top, pill.right - px(10.0, s), pill.bottom), tp, 600, fg, 0);
 
-    // 顶栏授权徽标：试用剩余天数 / 已授权有效期，紧挨状态胶囊左侧。
+    // 顶栏授权徽标（试用剩余天数 / 已授权有效期）：紧挨状态胶囊左侧的可点击胶囊按钮，
+    // 点击弹出「本机信息与授权」对话框；绘制时记录命中矩形供鼠标点击/悬浮判断。
+    ui.badge_hit = rc(0, 0, 0, 0);
     if snap.license.active {
+        let licensed = snap.license.state == crate::license::LicenseState::Licensed;
         let badge = snap.license.badge_text();
         let bpx = fs(11.5, s);
-        let bdw = measure_text(ui, hdc, &badge, bpx, 500);
-        let bxr = pill.left - px(14.0, s);
-        let bxl = bxr - bdw;
-        if bxl > bx + bw + px(56.0, s) {
-            let col = if snap.license.state == crate::license::LicenseState::Licensed { GREEN_D } else { SUB };
-            draw_text_aligned(ui, hdc, &badge, rc(bxl, 0, bxr, hh), bpx, 500, col, 2);
+        let bdw = measure_text(ui, hdc, &badge, bpx, 600);
+        let bpad = px(12.0, s);
+        let bw = bdw + 2 * bpad;
+        let bh = px(28.0, s);
+        let bxr = pill.left - px(10.0, s);
+        let bxl = bxr - bw;
+        if bxl > bx + bw + px(48.0, s) {
+            let br = rc(bxl, (hh - bh) / 2, bxr, (hh - bh) / 2 + bh);
+            let hovered = ui.hover == HitId::LicenseBadge;
+            let bgc = if licensed {
+                if hovered { 0xD6EFDD } else { 0xE8F5EC }
+            } else if hovered {
+                SOFT_HOVER
+            } else {
+                SOFT
+            };
+            let col = if licensed { GREEN_D } else if hovered { TEXT } else { SUB };
+            fill_round(hdc, br, bh / 2, bgc);
+            if hovered {
+                stroke_round(hdc, br, bh / 2, if licensed { GREEN_D } else { ACCENT }, 1);
+            }
+            draw_text_aligned(ui, hdc, &badge, rc(bxl + bpad, br.top, bxr - bpad, br.bottom), bpx, 600, col, 1);
+            ui.badge_hit = br;
         }
     }
 }

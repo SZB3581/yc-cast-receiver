@@ -63,6 +63,8 @@ pub enum HitId {
     ModeAutoNext,
     CopyInfo,
     Activate,
+    /// 顶栏授权徽标（试用剩余天数 / 已授权有效期）：点击弹出「本机信息与授权」。
+    LicenseBadge,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -110,6 +112,8 @@ pub struct Ui {
     pub copied_until: Option<Instant>,
     /// 到期过渡提示气泡本轮只弹一次。
     pub license_balloon_shown: bool,
+    /// 顶栏授权徽标的命中矩形（由 paint_header 在绘制时写入；失效/全屏时为零矩形）。
+    pub badge_hit: RECT,
 }
 
 // 仅主线程访问；Mutex 用于从全局安全取得。
@@ -179,6 +183,7 @@ impl Runtime {
                 last_license_active: license_active,
                 copied_until: None,
                 license_balloon_shown: false,
+                badge_hit: RECT { left: 0, top: 0, right: 0, bottom: 0 },
             }),
             data_dir,
             exe_path,
@@ -1499,6 +1504,9 @@ const LICENSE_CLASS: &str = "YCCastLicenseDlg";
 const ID_LICENSE_EDIT: i32 = 2201;
 const ID_LICENSE_ERR: i32 = 2202;
 const ID_LICENSE_MC: i32 = 2203;
+const ID_LICENSE_STATUS: i32 = 2204;
+const ID_LICENSE_DEVICE: i32 = 2205;
+const ID_LICENSE_NOTE: i32 = 2206;
 const ID_LICENSE_OK: usize = 1;
 const ID_LICENSE_CANCEL: usize = 2;
 
@@ -1537,8 +1545,8 @@ pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
             return;
         }
     }
-    let w = px(580.0);
-    let h = px(318.0);
+    let w = px(600.0);
+    let h = px(374.0);
     LICENSE_DIALOG_ACTIVATED.store(false, Ordering::SeqCst);
     let mut orc: RECT = std::mem::zeroed();
     if GetWindowRect(owner, &mut orc) == 0 {
@@ -1546,7 +1554,7 @@ pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
     }
     let x = orc.left + ((orc.right - orc.left) - w) / 2;
     let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
-    let title = wide("输入授权码激活");
+    let title = wide("本机信息与授权");
     let dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         cls.as_ptr(),
@@ -1657,17 +1665,25 @@ unsafe extern "system" fn license_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 }
                 h
             };
-            mk("STATIC", "请粘贴服务提供方发送的授权码（以 ACPA1 开头）：", st_static, pad, px(14.0), inner_w, px(22.0), 0);
-            let edit = mk("EDIT", "", st_edit, pad, px(40.0), inner_w, px(32.0), ID_LICENSE_EDIT);
-            let mc = rt.license.machine_code().to_string();
-            let mc_line = format!("本机机器码：{}", mc);
-            mk("STATIC", &mc_line, st_static, pad, px(84.0), inner_w, px(22.0), ID_LICENSE_MC);
+            let view = rt.license.view();
+            let mc_line = format!("本机机器码：{}", view.machine_code);
+            mk("STATIC", &mc_line, st_static, pad, px(14.0), inner_w, px(24.0), ID_LICENSE_MC);
+            let status_line = format!("当前授权状态：{}", view.short_status());
+            mk("STATIC", &status_line, st_static, pad, px(40.0), inner_w, px(22.0), ID_LICENSE_STATUS);
+            let device_line = format!(
+                "设备名称：{}　　软件版本：v{}",
+                one_line(&rt.ctrl.device_name(), 24),
+                crate::util::APP_VERSION
+            );
+            mk("STATIC", &device_line, st_static, pad, px(64.0), inner_w, px(22.0), ID_LICENSE_DEVICE);
+            mk("STATIC", "输入授权码（以 ACPA1 开头）：", st_static, pad, px(100.0), inner_w, px(22.0), 0);
+            let edit = mk("EDIT", "", st_edit, pad, px(126.0), inner_w, px(32.0), ID_LICENSE_EDIT);
+            let err = mk("STATIC", "", st_static, pad, px(166.0), inner_w, px(22.0), ID_LICENSE_ERR);
             let note = format!(
-                "授权码由 {} 通过邮箱 {} 发送；如尚未申请，请先在授权页点击「一键复制申请信息」发送邮件。",
+                "授权码由 {} 通过邮箱 {} 发送；尚未申请时，可在授权页点击「一键复制申请信息」发送邮件。",
                 SUPPORT_PROVIDER, SUPPORT_EMAIL
             );
-            mk("STATIC", &note, st_static, pad, px(108.0), inner_w, px(40.0), 0);
-            let err = mk("STATIC", "", st_static, pad, px(152.0), inner_w, px(22.0), ID_LICENSE_ERR);
+            mk("STATIC", &note, st_static, pad, px(192.0), inner_w, px(44.0), ID_LICENSE_NOTE);
             let by = ch - px(48.0);
             let bw = px(104.0);
             let bh = px(32.0);
@@ -1888,13 +1904,20 @@ unsafe fn handle_mouse_move(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
         cursor_for_hit(HitId::Progress);
         return;
     }
-    let hit = crate::ui_paint::hit_test(&l, &snap, x, y);
+    let mut hit = crate::ui_paint::hit_test(&l, &snap, x, y);
+    if hit == HitId::None && !l.locked && pt_inside(&ui.badge_hit, x, y) {
+        hit = HitId::LicenseBadge;
+    }
     if hit != ui.hover {
         ui.hover = hit;
         InvalidateRect(hwnd, std::ptr::null(), 0);
         invalidate_overlay();
     }
     cursor_for_hit(hit);
+}
+
+fn pt_inside(r: &RECT, x: i32, y: i32) -> bool {
+    x >= r.left && x < r.right && y >= r.top && y < r.bottom
 }
 
 unsafe fn on_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, lparam: LPARAM) {
@@ -1920,7 +1943,10 @@ unsafe fn handle_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
     let mut rc: RECT = std::mem::zeroed();
     GetClientRect(hwnd, &mut rc);
     let l = crate::ui_paint::compute_layout(rc.right - rc.left, rc.bottom - rc.top, &snap, ui.fullscreen, ui.dpi_scale);
-    let hit = crate::ui_paint::hit_test(&l, &snap, x, y);
+    let mut hit = crate::ui_paint::hit_test(&l, &snap, x, y);
+    if hit == HitId::None && !l.locked && pt_inside(&ui.badge_hit, x, y) {
+        hit = HitId::LicenseBadge;
+    }
     match hit {
         HitId::Play => {
             drop(ui);
@@ -1958,6 +1984,12 @@ unsafe fn handle_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
             InvalidateRect(hwnd, std::ptr::null(), 0);
         }
         HitId::Activate => {
+            drop(ui);
+            open_license_dialog(hwnd, rt);
+            return;
+        }
+        HitId::LicenseBadge => {
+            // 普通界面顶栏的授权徽标：点击弹出「本机信息与授权」（查看机器码 / 输入授权码）。
             drop(ui);
             open_license_dialog(hwnd, rt);
             return;
