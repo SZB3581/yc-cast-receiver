@@ -33,6 +33,14 @@ pub const WM_APP_OPEN_CONFIG: u32 = 0x8000 + 5;
 pub const WM_APP_OPEN_LOGS: u32 = 0x8000 + 6;
 const CREATE_NO_WINDOW: u32 = 0x08000000;
 
+/// 仅播放当前视频（Single）自然播完后的“防自动连播”保护窗口：
+/// 抖音等投屏 App 会在当前视频播完后 1~3 秒内自动下发下一段视频的
+/// `Stop → SetAVTransportURI → Play`；窗口内拒绝控制端新一轮投屏请求，
+/// 让本次投屏真正结束、主窗口保持收起在托盘（不重新全屏、不播放下一段）。
+const SINGLE_END_GUARD: Duration = Duration::from_secs(8);
+/// 控制端在片尾附近主动 Stop（与 libVLC 自然结束事件存在竞态）时，同样视为播完并启用保护。
+const NEAR_END_MARGIN_MS: i64 = 3000;
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Phase {
     Idle,
@@ -132,6 +140,8 @@ struct State {
     last_worker_time_ms: i64,
     playing_since: Option<Instant>,
     end_handled: bool,
+    /// 仅播放当前模式自然结束后的防自动连播保护截止时间（到点或用户本地操作后解除）。
+    single_end_guard_until: Option<Instant>,
     play_mode: String,
 }
 
@@ -218,6 +228,7 @@ impl Controller {
             last_worker_time_ms: 0,
             playing_since: None,
             end_handled: false,
+            single_end_guard_until: None,
             play_mode: "NORMAL".into(),
         };
         Arc::new(Self {
@@ -328,16 +339,41 @@ impl Controller {
 
     /// 切换播放模式并立即持久化；通知 UI 刷新托盘与侧栏选中态。
     pub fn set_playback_mode(&self, mode: PlaybackMode) {
+        let had_guard;
         {
             let mut g = self.state.lock().unwrap();
+            had_guard = g.single_end_guard_until.take().is_some();
             if g.cfg.playback_mode == mode {
+                if had_guard {
+                    crate::log_info!("仅播放当前视频：切换模式，解除结束保护");
+                }
                 return;
             }
             g.cfg.playback_mode = mode;
         }
+        if had_guard {
+            crate::log_info!("仅播放当前视频：切换模式，解除结束保护");
+        }
         self.persist_current_config();
         crate::log_info!("播放模式已切换为 {}", mode.label());
         self.notify_ui();
+    }
+
+    /// 仅播放当前模式自然播完后，本机用户操作（打开主界面 / 点击播放、重试 / 切换模式）时解除防连播保护。
+    pub fn clear_single_end_guard(&self) {
+        let cleared = {
+            let mut g = self.state.lock().unwrap();
+            g.single_end_guard_until.take().is_some()
+        };
+        if cleared {
+            crate::log_info!("仅播放当前视频：本机用户操作，解除结束保护");
+        }
+    }
+
+    /// 当前是否处于“仅播放当前"自然播完后的防自动连播保护期。
+    fn single_guard_active(g: &State, now: Instant) -> bool {
+        g.cfg.playback_mode == PlaybackMode::Single
+            && g.single_end_guard_until.map_or(false, |t| now < t)
     }
 
     /// 托盘菜单切换布尔配置并持久化；返回 None 表示未知配置键。
@@ -728,6 +764,7 @@ impl Controller {
         }
         let mode = self.state.lock().unwrap().cfg.playback_mode;
         let mut relaunch = false;
+        let mut single_ended = false;
         {
             let mut g = self.state.lock().unwrap();
             if gen != g.worker_gen || !g.worker_active || g.end_handled {
@@ -772,12 +809,26 @@ impl Controller {
                 g.connect_deadline = None;
                 g.worker_active = false;
                 g.pending_launch = false;
+                if mode == PlaybackMode::Single {
+                    // 防自动连播：抖音等 App 会在播完后立刻自动下发下一段视频的
+                    // Stop → SetAVTransportURI → Play；窗口内拒绝并保持收起至托盘。
+                    g.single_end_guard_until = Some(Instant::now() + SINGLE_END_GUARD);
+                    g.next_uri.clear();
+                    g.next_meta.clear();
+                    single_ended = true;
+                }
             }
         }
         let _ = gen;
         self.take_worker(true);
         self.emit_avt();
         self.notify_ui();
+        if single_ended {
+            crate::log_info!(
+                "仅播放当前视频：当前视频已播完，关闭播放页并收起至托盘；{} 秒内忽略控制端自动连播请求",
+                SINGLE_END_GUARD.as_secs()
+            );
+        }
         if relaunch {
             self.request_render();
         }
@@ -960,6 +1011,23 @@ impl Controller {
         if raw.is_empty() {
             return Err(UpnpError::new(716, "Resource not found"));
         }
+        {
+            let g = self.state.lock().unwrap();
+            let now = Instant::now();
+            if Self::single_guard_active(&g, now) {
+                let left = g
+                    .single_end_guard_until
+                    .map(|t| t.saturating_duration_since(now).as_secs() + 1)
+                    .unwrap_or(0);
+                drop(g);
+                crate::log_info!(
+                    "仅播放当前视频：本次投屏已结束，忽略控制端自动连播请求 host={}（结束保护剩余约 {} 秒）",
+                    url_host(raw),
+                    left
+                );
+                return Err(UpnpError::new(701, "Transition not available"));
+            }
+        }
         let mut final_uri = raw.to_string();
         let mut rewritten = false;
         {
@@ -1018,6 +1086,17 @@ impl Controller {
 
     pub fn set_next_uri(&self, uri: &str, meta: &str, client_ip: &str) -> Result<(), UpnpError> {
         let raw = uri.trim();
+        {
+            let mut g = self.state.lock().unwrap();
+            if Self::single_guard_active(&g, Instant::now()) {
+                // 保护期内不接收预置下一项，防止控制端借此绕过单次结束。
+                g.next_uri.clear();
+                g.next_meta.clear();
+                drop(g);
+                self.emit_avt();
+                return Ok(());
+            }
+        }
         if raw.is_empty() {
             let mut g = self.state.lock().unwrap();
             g.next_uri.clear();
@@ -1058,6 +1137,11 @@ impl Controller {
         {
             let mut g = self.state.lock().unwrap();
             if g.uri.is_empty() {
+                return Err(UpnpError::new(701, "Transition not available"));
+            }
+            if Self::single_guard_active(&g, Instant::now()) {
+                drop(g);
+                crate::log_info!("仅播放当前视频：本次投屏已结束，忽略控制端自动播放请求");
                 return Err(UpnpError::new(701, "Transition not available"));
             }
             gen = g.worker_gen;
@@ -1137,8 +1221,31 @@ impl Controller {
     }
 
     pub fn stop(&self) -> Result<(), UpnpError> {
+        self.stop_inner(false)
+    }
+
+    /// UPnP 控制端（手机投屏 App）发起的 Stop。
+    pub fn stop_from_client(&self) -> Result<(), UpnpError> {
+        self.stop_inner(true)
+    }
+
+    fn stop_inner(&self, from_client: bool) -> Result<(), UpnpError> {
+        let mut near_end_armed = false;
         {
             let mut g = self.state.lock().unwrap();
+            // 片尾竞态：控制端在视频即将播完时先发 Stop（早于 libVLC 结束事件），
+            // 也要按“自然播完”处理，启用防自动连播保护，避免紧接着的自动连播绕过结束逻辑。
+            if from_client
+                && g.cfg.playback_mode == PlaybackMode::Single
+                && matches!(g.phase, Phase::Playing | Phase::Buffering)
+                && g.duration_ms > 0
+                && g.position_ms + NEAR_END_MARGIN_MS >= g.duration_ms
+            {
+                g.single_end_guard_until = Some(Instant::now() + SINGLE_END_GUARD);
+                g.next_uri.clear();
+                g.next_meta.clear();
+                near_end_armed = true;
+            }
             g.worker_gen = g.worker_gen.wrapping_add(1);
             g.worker_active = false;
             g.phase = Phase::Idle;
@@ -1161,6 +1268,12 @@ impl Controller {
         }
         self.take_worker(true);
         crate::log_info!("Stop");
+        if near_end_armed {
+            crate::log_info!(
+                "仅播放当前视频：控制端在片尾停止（视为播完），关闭播放页并收起至托盘；{} 秒内忽略控制端自动连播请求",
+                SINGLE_END_GUARD.as_secs()
+            );
+        }
         self.emit_avt();
         self.notify_ui();
         Ok(())
@@ -1198,6 +1311,9 @@ impl Controller {
     pub fn next_track(&self) -> Result<(), UpnpError> {
         {
             let mut g = self.state.lock().unwrap();
+            if Self::single_guard_active(&g, Instant::now()) {
+                return Err(UpnpError::new(701, "Transition not available"));
+            }
             if g.next_uri.is_empty() {
                 return Err(UpnpError::new(711, "Illegal seek target"));
             }
@@ -1295,6 +1411,8 @@ impl Controller {
                 if self.state.lock().unwrap().uri.is_empty() {
                     return;
                 }
+                // 本机界面主动重播：解除单次结束保护。
+                self.clear_single_end_guard();
                 let _ = self.play();
             }
         }
@@ -1308,6 +1426,7 @@ impl Controller {
         if self.state.lock().unwrap().uri.is_empty() {
             return;
         }
+        self.clear_single_end_guard();
         let _ = self.play();
     }
 

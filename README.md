@@ -54,7 +54,7 @@
 
 | 指标 | 实测值 |
 | --- | --- |
-| 主程序体积 | 922,112 字节（约 0.9 MB，已 strip） |
+| 主程序体积 | 927,232 字节（约 0.9 MB，已 strip） |
 | 启动 → HTTP 就绪 | 约 86 ms |
 | 启动 → SSDP 就绪 | 约 87 ms |
 | 空闲内存（启动 3 s 后） | 工作集 11.0 MB / 私有 3.2 MB |
@@ -64,12 +64,12 @@
 | 播放时内存（父 + VLC 子进程） | 12.3 MB + 103.4 MB ≈ 116 MB |
 | 播放 CPU（640×360 H.264 + AAC，硬解） | 约 3.0% 单核（子进程） |
 | 停止 1.5 s 后 | 子进程退出，父进程回落约 12.3 MB / 3.5 MB 私有 |
-| 安装包 | 约 31 MB（lzma2 压缩，内含便携 VLC），文件名 `PCCastTool-Rust-Setup-1.3.1.exe` |
+| 安装包 | 约 31 MB（lzma2 压缩，内含便携 VLC），文件名 `PCCastTool-Rust-Setup-1.3.2.exe` |
 | 端到端黑盒验收 | **23 / 23 PASS** |
 | 设备名称自定义（改名 / 校验 / 持久化 / 即时生效） | **12 / 12 PASS** |
 | 全屏交互测试 | **24 / 24 PASS** |
 | 播放收起与关闭稳定性 | **37 / 37 PASS** |
-| 交互优化（空格键 / 暂停覆盖层 / 播放模式 / 静默收起） | **49 / 49 PASS** |
+| 交互优化（空格键 / 暂停覆盖层 / 播放模式 / 静默收起 / 仅播放当前防自动连播） | **58 / 58 PASS** |
 | 加密授权与 7 天试用（CLI / DPAPI 存储 / 到期门禁 / 一键复制 / 对话框激活 / 顶栏徽标与对话框「一键复制本页信息」 / 到期后无法投屏端到端） | **109 / 109 PASS** |
 | 单元测试（授权验签 / 状态机 / 配置 / 协议） | **23 / 23 PASS** |
 | 安装 → 使用 → 卸载全流程 | 通过（正常流程无错误弹窗，清理完整） |
@@ -86,7 +86,7 @@
 | --- | --- |
 | <img src="docs/screenshots/locked.png" width="420" alt="授权到期锁定页"> | <img src="docs/screenshots/license_dialog.png" width="300" alt="本机信息与授权对话框"> |
 
-界面只有一屏：顶部状态胶囊、设备名「PC投屏工具」（默认，可点右侧「修改名称」随时修改）、播放模式选择、投屏三步指引、进度条和播放控制。视觉语言参考苹果 iPhone 官网：`#F5F5F7` 浅灰留白底、纯白圆角卡片、发丝线分隔、深色渐变舞台配柔光与蓝色渐变胶囊主按钮；窗口缩小时自动收起侧栏并等比缩放，最小 860×590 仍完整可用。**默认开机自启，默认播放模式为「仅播放当前投屏视频」**（播完自动收起至托盘待机）。支持 `F11` 全屏、`Esc` 退出全屏、`空格` 播放/暂停（仅在播放/暂停中生效，焦点在输入框等可编辑控件时不响应，按住不放不会连续切换）；暂停时画面中央显示带虚化背景的播放按钮，点击即可恢复；关闭按钮静默隐藏到托盘，不弹提示。**平时你根本看不到它。**
+界面只有一屏：顶部状态胶囊、设备名「PC投屏工具」（默认，可点右侧「修改名称」随时修改）、播放模式选择、投屏三步指引、进度条和播放控制。视觉语言参考苹果 iPhone 官网：`#F5F5F7` 浅灰留白底、纯白圆角卡片、发丝线分隔、深色渐变舞台配柔光与蓝色渐变胶囊主按钮；窗口缩小时自动收起侧栏并等比缩放，最小 860×590 仍完整可用。**默认开机自启，默认播放模式为「仅播放当前投屏视频」**（播完自动收起至托盘待机，并在 8 秒保护期内忽略控制端自动下发的连播/自动播放请求）。支持 `F11` 全屏、`Esc` 退出全屏、`空格` 播放/暂停（仅在播放/暂停中生效，焦点在输入框等可编辑控件时不响应，按住不放不会连续切换）；暂停时画面中央显示带虚化背景的播放按钮，点击即可恢复；关闭按钮静默隐藏到托盘，不弹提示。**平时你根本看不到它。**
 
 **全屏交互（参考抖音电脑版）**：投屏播放一开始就**自动进入真全屏**——画面铺满整个显示器，不保留底部控制区占位；全屏默认只显示画面，**移动鼠标时才浮出底部控制栏，鼠标静止 3 秒自动隐藏**（`FS_IDLE_HIDE_MS = 3000`）。中途 `Esc` / `F11` /「退出全屏」回到窗口播放后，本次播放不再自动全屏；**播放结束或停止播放后自动退出全屏并完全收起回托盘待机**（无论投屏前主窗口是否打开，都不保留黑屏/黑框/空窗口，不置顶、不抢焦点）。关闭按钮与拖动进度/音量均已消除同步消息重入死锁，关闭及时完成、界面不卡死；主进程异常退出时由 Job 对象自动回收播放子进程，不留孤儿窗口。由 `tests/test_fullscreen_ui.py`（24/24）与 `tests/test_playback_cleanup.py`（37/37）用 Win32 API 逐项断言。
 
@@ -118,12 +118,12 @@
 
 ### 1. 安装
 
-到 [Releases](https://github.com/SZB3581/yc-cast-receiver/releases/latest) 下载 `PCCastTool-Rust-Setup-1.3.1.exe` 双击安装（需要管理员权限，用于写入 `Program Files` 与添加防火墙规则）。安装完即写入当前用户自启项，并默认放行专用/域网络防火墙；之后每次登录 Windows 它都自动在后台待命。
+到 [Releases](https://github.com/SZB3581/yc-cast-receiver/releases/latest) 下载 `PCCastTool-Rust-Setup-1.3.2.exe` 双击安装（需要管理员权限，用于写入 `Program Files` 与添加防火墙规则）。安装完即写入当前用户自启项，并默认放行专用/域网络防火墙；之后每次登录 Windows 它都自动在后台待命。
 
 静默安装：
 
 ```bat
-PCCastTool-Rust-Setup-1.3.1.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\YCCastReceiver" /LOG="%TEMP%\yccast_setup.log"
+PCCastTool-Rust-Setup-1.3.2.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\YCCastReceiver" /LOG="%TEMP%\yccast_setup.log"
 ```
 
 安装器基于 Inno Setup 7.1.1 打包；在 Windows 10 1607 上保持 32 位安装模式，规避该版本 64 位模式的 `CreateProcess 错误 87`。**无需单独安装 VLC、.NET 或 VC 运行库。**
@@ -151,7 +151,8 @@ PCCastTool-Rust-Setup-1.3.1.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D
 - 可自定义设备名 **「PC投屏工具」**（默认）：主界面点「修改名称」或托盘菜单「修改投屏显示名称…」即可改名（1–24 个字符，去除首尾/多余空白），保存后写入 `config.json`，设备描述 `friendlyName`、窗口标题、托盘提示与界面文案立即同步，无需重启；也可直接编辑 `config.json` 的 `device_name` 字段（旧字段 `friendly_name` 已弃用，出现时记告警并忽略）
 - 多网卡：每张有效 IPv4 网卡各自收发 SSDP，并在各自网卡上通告
 - 回环地址改写：手机误把 `127.0.0.1` / `localhost` 媒体地址发给电脑时，自动改写为手机来源 IP
-- 播放模式三种，可在侧栏或托盘菜单「播放模式」即时切换并持久化到 `config.json` 的 `playback_mode`：**仅播放当前投屏视频**（默认，播完自动收起至托盘待机，忽略控制端预置的下一项）/ **循环播放当前投屏视频** / **自动播放下一个视频（当前模式）**（有下一项则连播，没有则收起）
+- 播放结束收尾（仅播放当前）：视频自然播完或控制端在片尾 3 秒内停止时，立即关闭播放页并收起至托盘待机，并开启 8 秒结束保护——期间拒绝控制端自动下发的 `SetAVTransportURI` / `Play` / `Next`（SOAP 701），`Stop` 仍返回 200；Loop / AutoNext 模式不受影响
+- 播放模式三种，可在侧栏或托盘菜单「播放模式」即时切换并持久化到 `config.json` 的 `playback_mode`：**仅播放当前投屏视频**（默认，播完自动收起至托盘待机，忽略控制端预置的下一项；播完后 8 秒内拦截控制端自动下发的下一视频/自动播放请求，避免 App 自动连播，打开主界面、点击暂停/重试或切换模式即解除）/ **循环播放当前投屏视频** / **自动播放下一个视频（当前模式）**（有下一项则连播，没有则收起）
 - 暂停覆盖层：暂停时在画面中央显示抓取当前画面并做盒模糊的虚化圆形播放按钮（置顶分层弹窗、不抢焦点，点击命中真实屏幕位置），恢复播放即隐藏
 - 空格键切换播放/暂停：仅 `Playing / Buffering / Paused` 阶段生效；忽略按住不放的自动重复；键盘焦点在输入框/组合框等可编辑区域时不响应（重命名对话框拥有独立模态消息循环，空格只进入其编辑框）
 - 离线加密授权：首次安装免费试用 7 天；到期/失效后锁定投屏并显示授权页（本机机器码、状态、Work Buddy 服务提供方与 `358167337@qq.com`），支持「一键复制申请信息」与「输入授权码激活」；**普通界面顶栏的授权有效期徽标（「试用剩余 N 天」/「已授权 · 至 YYYY-MM-DD」）可点击，弹出「本机信息与授权」对话框**（查看本机机器码与授权状态、**一键复制本页信息**、直接输入授权码）；RSA-2048 验签、DPAPI 加密 `license.dat`、注册表镜像防重置、防回拨时间；命令行 `--license-info` / `--activate`
@@ -215,7 +216,7 @@ cargo build --release --offline
 # 产物：target/release/YCCastReceiver.exe（约 0.9 MB）
 ```
 
-安装包：安装 Inno Setup 7 后执行 `ISCC.exe installer/YCCastReceiver.iss`，输出到 `dist/PCCastTool-Rust-Setup-1.3.1.exe`。
+安装包：安装 Inno Setup 7 后执行 `ISCC.exe installer/YCCastReceiver.iss`，输出到 `dist/PCCastTool-Rust-Setup-1.3.2.exe`。
 
 测试（Python 3 + Pillow + psutil；命令里的 `192.168.9.102` 是测试机局域网 IP，换成你本机的网卡 IP）：
 
@@ -250,7 +251,7 @@ python tests/measure.py
 
 # 9) 交互优化（关闭无气泡、暂停覆盖层、播放模式与播完收起、空格键、默认值）
 python tests/test_playback_modes.py
-# → 49/49 passed
+# → 58/58 passed
 
 # 10) 加密授权与 7 天试用（CLI/DPAPI/状态机/锁定门禁/SSDP 静默/一键复制/对话框激活与一键复制本页信息/顶栏徽标点击/到期后无法投屏端到端）
 #     需本机存在 D:\红果短剧\授权码计算器（含私钥，仅测试签发用；可用 LICENSE_CALC_DIR 覆盖）
@@ -293,8 +294,8 @@ tools/              图标生成与界面截图脚本（gen_icons.py / capture_s
 
 ## 版本与上架信息
 
-- 当前版本：**v1.3.1**（应用名：PC、工控机、服务器端投屏工具-rust编写；主程序 `YCCastReceiver.exe`；安装包 `PCCastTool-Rust-Setup-1.3.1.exe`）
-- 版本核对：`YCCastReceiver.exe --version > ver.txt`，输出 `PC、工控机、服务器端投屏工具-rust编写 1.3.1`
+- 当前版本：**v1.3.2**（应用名：PC、工控机、服务器端投屏工具-rust编写；主程序 `YCCastReceiver.exe`；安装包 `PCCastTool-Rust-Setup-1.3.2.exe`）
+- 版本核对：`YCCastReceiver.exe --version > ver.txt`，输出 `PC、工控机、服务器端投屏工具-rust编写 1.3.2`
 - 授权：首次安装免费试用 7 天，到期后需联系 Work Buddy 服务提供方或 `358167337@qq.com` 获取本机授权码；`YCCastReceiver.exe --license-info` 可查看本机机器码与授权状态
 - 设备名称：默认 `PC投屏工具`，可自定义（`config.json` → `device_name`，或主界面/托盘改名）
 - 上架与收费说明（收费范围、计费方式、交付内容、额外费用、运行条件、权限与数据用途、更新记录）：见 [docs/LISTING.md](docs/LISTING.md)

@@ -8,8 +8,8 @@
 | --- | --- |
 | 应用名称（中文） | PC、工控机、服务器端投屏工具-rust编写 |
 | 应用名称（英文） | Rust-Built Casting Tool for PC, IPC & Server |
-| 当前版本 | 1.3.1（主程序 `YCCastReceiver.exe`，安装包 `PCCastTool-Rust-Setup-1.3.1.exe`） |
-| 版本核对 | `YCCastReceiver.exe --version > ver.txt` → `PC、工控机、服务器端投屏工具-rust编写 1.3.1`；`YCCastReceiver.exe --license-info` 查看机器码与授权状态 |
+| 当前版本 | 1.3.2（主程序 `YCCastReceiver.exe`，安装包 `PCCastTool-Rust-Setup-1.3.2.exe`） |
+| 版本核对 | `YCCastReceiver.exe --version > ver.txt` → `PC、工控机、服务器端投屏工具-rust编写 1.3.2`；`YCCastReceiver.exe --license-info` 查看机器码与授权状态 |
 | 类型 | Windows 桌面软件（Rust + Win32 原生）+ WorkBuddy 专家（Agent 型） |
 | 作者 / 发布者 | SZB3581 |
 | 仓库与问题反馈 | https://github.com/SZB3581/yc-cast-receiver （Issues 接收缺陷与建议反馈，一般 1–3 个工作日内响应） |
@@ -21,7 +21,7 @@
 
 ## 3. 功能与交付内容
 
-- **软件本体**（安装包 `PCCastTool-Rust-Setup-1.3.1.exe`，约 31 MB，内含便携 VLC 3.0.24，无需另装运行库）：DLNA/UPnP MediaRenderer（SSDP 发现、AVTransport / RenderingControl / ConnectionManager、GENA 事件）、自动真全屏、控制栏自动隐藏、断线自动重连、默认开机自启、系统托盘常驻、单实例；三种播放模式（仅播放当前（默认）/ 循环当前 / 自动下一个）、暂停中央虚化播放按钮、空格键播放/暂停、苹果官网风格界面。
+- **软件本体**（安装包 `PCCastTool-Rust-Setup-1.3.2.exe`，约 31 MB，内含便携 VLC 3.0.24，无需另装运行库）：DLNA/UPnP MediaRenderer（SSDP 发现、AVTransport / RenderingControl / ConnectionManager、GENA 事件）、自动真全屏、控制栏自动隐藏、断线自动重连、默认开机自启、系统托盘常驻、单实例；三种播放模式（仅播放当前（默认，播完自动收起并防止 App 自动连播）/ 循环当前 / 自动下一个）、暂停中央虚化播放按钮、空格键播放/暂停、苹果官网风格界面。
 - **加密授权与 7 天免费试用**：首次安装自动开始 7 天免费试用；试用到期、授权到期或授权失效后锁定投屏功能（UPnP 控制动作返回 SOAP Fault 705 `Transport is locked`、SSDP 停止被发现、正在播放的流立即中断且不再拉流），界面显示整页授权提示——本机机器码、软件版本、设备名称、当前状态、Work Buddy 服务提供方与联系邮箱 `358167337@qq.com`；支持「一键复制申请信息」（含机器码的申请模板写入剪贴板）与「输入授权码激活」。普通界面顶栏授权徽标可点击弹出「本机信息与授权」对话框，对话框内提供「一键复制本页信息」（复制本页显示的机器码、版本、设备名、授权状态与收件邮箱）并提示把信息发送到 `358167337@qq.com` 申请授权码。授权码为离线 RSA-2048 签名校验（与 `D://红果短剧//授权码计算器` 配套），与本机机器码绑定，无需联网激活；数据文件 `license.dat` 使用 Windows DPAPI 加密并写注册表防重置镜像。
 - **可自定义投屏显示名称**：默认「PC投屏工具」，主界面「修改名称」或托盘菜单「修改投屏显示名称…」可改 1–24 个字符，保存后 `description.xml` 的 `friendlyName`、窗口标题、托盘提示与界面文案立即生效，并写入 `%APPDATA%\YCCastReceiver\config.json` 的 `device_name`。
 - **专家服务**（付费权益）：围绕该软件的安装部署、同网段/防火墙/播放故障排查、设备命名与多台区分、性能与免打扰答疑，提供结论先行的中文指导，并附带可验证规格、排查手册与只读诊断脚本 `diagnose.py`。
@@ -65,7 +65,14 @@
 
 ## 8. 版本更新记录
 
-### v1.3.1（2027-01-01，当前上架版本）
+### v1.3.2（2027-01-01，当前上架版本）
+
+- 修复「仅播放当前投屏视频」（默认模式）播完后不关闭播放页、自动继续播放下一视频的问题：原因是手机 App 在当前视频播完后 1~8 秒内会自动下发 `Stop → SetAVTransportURI(下一视频) → Play` 新会话（部分 App 还会在片尾 3 秒内先发 `Stop`），接收端原先只忽略预置的 `next_uri`，未拦截随后到达的新会话。
+- 新增**仅播放当前结束保护期**（8 秒）：自然播完或控制端在片尾 3 秒内 `Stop` 时，立即关闭播放页并收起至托盘待机，保护期内拒绝控制端的 `SetAVTransportURI` / `Play` / `Next`（SOAP 701 `Transition not available`）、`SetNextAVTransportURI` 接受但清空，`Stop` 仍返回 200；用户本机操作（打开主界面、托盘唤起、界面播放/重试、切换播放模式）立即解除保护。Loop（循环）与 AutoNext（自动播放下一个）模式行为不变。
+- `tests/test_playback_modes.py` 新增 9 项结束保护断言，总数 49 → **58/58**；`tests/test_license.py` **109/109**、`tests/test_playback_cleanup.py` **37/37**、`tests/test_fullscreen_ui.py` **24/24**、`tests/test_device_name.py` **12/12**、`cargo test --release` **23 passed** 全部通过。
+- 安装包更新为 `PCCastTool-Rust-Setup-1.3.2.exe`；`--version` 输出 1.3.2。
+
+
 
 - 「本机信息与授权」对话框新增「**一键复制本页信息**」按钮：把本页显示的机器码、软件版本、设备名称、授权状态、软件名称与收件邮箱一次写入剪贴板（按钮短暂显示「已复制本页信息」）；底部提示改为「申请授权码：点击「一键复制本页信息」，复制内容发送到邮箱 358167337@qq.com；授权码由 Work Buddy 服务提供方 通过该邮箱发送。」
 - 端到端验证**授权到期后无法投屏**：新增 `tests/test_license.py` D 部分（试用到期、授权到期、播放中到期三种情形）——到期后 SSDP 0 回复、`SetAVTransportURI`/`Play`/`GetTransportInfo` 返回 SOAP 705、本地媒体服务器 0 次拉流，正在播放的流立即中断并退出全屏切回授权页；测试总数 69 → **109/109**。

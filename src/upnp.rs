@@ -636,7 +636,7 @@ fn dispatch_soap(ctrl: &Arc<Controller>, service: Service, body: &str, client_ip
                     Ok(soap_response(service, &action, &[]))
                 }
                 "Stop" => {
-                    ctrl.stop()?;
+                    ctrl.stop_from_client()?;
                     Ok(soap_response(service, &action, &[]))
                 }
                 "Seek" => {

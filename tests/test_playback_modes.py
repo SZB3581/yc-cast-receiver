@@ -327,6 +327,38 @@ def main():
         check("仅播放当前模式：状态为 STOPPED", transport("127.0.0.1", PORT).get("state") == "STOPPED",
               str(transport("127.0.0.1", PORT).get("state")))
 
+        # ---------- 4b) 真实投屏 App（抖音等）播完自动下发下一段：仅播放当前模式必须拦截 ----------
+        # 复现真实链路：当前视频自然播完后，App 在 1~2 秒内自动发送 Stop → SetAVTransportURI(下一段) → Play。
+        # 结束保护期内必须拒绝新一轮投屏，保持播放页关闭并最小化在托盘，而不是自动连播下一段。
+        time.sleep(0.6)
+        st_stop, _ = soap("127.0.0.1", PORT, AVT, "Stop", [("InstanceID", 0)])
+        st_set, body_set = soap("127.0.0.1", PORT, AVT, "SetAVTransportURI", [
+            ("InstanceID", 0), ("CurrentURI", media_url("sample_ff.mp4")), ("CurrentURIMetaData", "")
+        ])
+        st_play, body_play = soap("127.0.0.1", PORT, AVT, "Play", [("InstanceID", 0), ("Speed", 1)])
+        check("结束保护：App 自动下发的 Stop 正常返回 200", st_stop == 200, str(st_stop))
+        check("结束保护：拦截自动连播的 SetAVTransportURI（SOAP 701）",
+              st_set == 500 and "701" in str(body_set), "%s %s" % (st_set, str(body_set)[:120]))
+        check("结束保护：拦截自动连播的 Play（SOAP 701）",
+              st_play == 500 and "701" in str(body_play), "%s %s" % (st_play, str(body_play)[:120]))
+        time.sleep(1.5)
+        p2 = position("127.0.0.1", PORT)
+        check("结束保护：未切到下一视频、仍为原视频 URI 且状态 STOPPED",
+              "sample_short.mp4" in str(p2.get("uri", "")) and
+              transport("127.0.0.1", PORT).get("state") == "STOPPED",
+              "%s / %s" % (p2.get("uri"), transport("127.0.0.1", PORT).get("state")))
+        check("结束保护：播放页保持关闭并最小化在托盘",
+              not IsWindowVisible(main_hwnd) and not IsWindowVisible(pause_hwnd))
+
+        # 用户主动打开主界面（托盘点击 / 显示主界面）→ 解除保护，允许立即重新投屏
+        PostMessageW(main_hwnd, WM_APP_SHOW, 0, 0)
+        check("结束保护：打开主界面可见", bool(wait_for(lambda: IsWindowVisible(main_hwnd), 3)))
+        check("结束保护：用户打开主界面后解除保护，可重新投屏", start_cast("sample_long.mp4"))
+        check("结束保护：解除后进入 PLAYING",
+              wait_for(lambda: transport("127.0.0.1", PORT).get("state") == "PLAYING", 10))
+        stop_cast()
+        check("结束保护：解除后停止播放收起", bool(wait_for(lambda: not IsWindowVisible(main_hwnd), 5)))
+
         # ---------- 5) 循环播放当前投屏视频 ----------
         set_mode_via_menu(main_hwnd, 141)
         check("切换为「循环播放当前投屏视频」并持久化", load_cfg().get("playback_mode") == "loop")
