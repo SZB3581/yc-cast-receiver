@@ -1,6 +1,6 @@
 ﻿; PC、工控机、服务器端投屏工具-rust编写 安装脚本（Inno Setup 6/7）
 #define MyAppName "PC、工控机、服务器端投屏工具-rust编写"
-#define MyAppVersion "1.3.2"
+#define MyAppVersion "1.3.3"
 #define MyAppPublisher "PC Cast Tool"
 #define MyAppExeName "YCCastReceiver.exe"
 

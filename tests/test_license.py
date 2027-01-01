@@ -457,7 +457,7 @@ def test_cli_and_storage():
           json.dumps({k: info.get(k) for k in ("state", "active", "days_left", "trial_days")}, ensure_ascii=False))
     exp_trial_end = (today + datetime.timedelta(days=TRIAL_DAYS)).strftime("%Y-%m-%d")
     check("A1 试用截止日 = 今天 + 7 天", info.get("trial_end") == exp_trial_end, "%s vs %s" % (info.get("trial_end"), exp_trial_end))
-    check("A1 版本号为 1.3.2", info.get("version") == "1.3.2", info.get("version"))
+    check("A1 版本号为 1.3.3", info.get("version") == "1.3.3", info.get("version"))
     check("A1 未激活时 authorized_expire 为空", info.get("licensed_expire") == "", info.get("licensed_expire"))
 
     # --- A2. license.dat 为 DPAPI 密文 ---
@@ -655,7 +655,7 @@ def test_locked_ui():
         clip = wait_for(lambda: (lambda t: t if mc in t else "")(get_clipboard()), 3)
         clip = clip or ""
         check("B4 点击「一键复制申请信息」后剪贴板写入申请信息",
-              mc in clip and SUPPORT_EMAIL in clip and "v1.3.2" in clip and "测试投屏机" in clip,
+              mc in clip and SUPPORT_EMAIL in clip and "v1.3.3" in clip and "测试投屏机" in clip,
               "click=(%d,%d) client=%dx%d s=%.2f copy_rect=%s clip=%r" % (cx, cy, cw, ch, s, btn_copy, clip[:120]))
         check("B4 申请信息包含请求模板要素（授权申请 / 收件邮箱 / 机器码行）",
               "【投屏软件授权申请】" in clip and ("收件邮箱：%s" % SUPPORT_EMAIL) in clip and ("机器码：%s" % mc) in clip and "请根据以上机器码" in clip,
@@ -848,7 +848,7 @@ def test_badge_click():
                     statics.append(t)
             all_txt = " | ".join(statics)
             check("C2 对话框展示当前授权状态（免费试用中 · 剩余 7 天）", "当前授权状态" in all_txt and "免费试用中" in all_txt and "剩余 7 天" in all_txt, all_txt[:200])
-            check("C2 对话框展示设备名称与软件版本", "会议室大屏" in all_txt and "v1.3.2" in all_txt, all_txt[:200])
+            check("C2 对话框展示设备名称与软件版本", "会议室大屏" in all_txt and "v1.3.3" in all_txt, all_txt[:200])
             edit = user32.FindWindowExW(dlg, None, "EDIT", None)
             check("C2 对话框包含授权码输入框", bool(edit))
             # 「一键复制本页信息」：复制机器码 / 授权状态 / 设备名称 / 版本 / 收件邮箱
@@ -861,7 +861,7 @@ def test_badge_click():
             clip = wait_for(lambda: (lambda t: t if mc in t else "")(get_clipboard()), 3) or ""
             check("C2 点击「一键复制本页信息」后剪贴板含机器码/授权状态/设备名称/版本/收件邮箱",
                   mc in clip and "免费试用中" in clip and "剩余 7 天" in clip and "会议室大屏" in clip
-                  and "v1.3.2" in clip and ("收件邮箱：%s" % SUPPORT_EMAIL) in clip and "软件版本" in clip,
+                  and "v1.3.3" in clip and ("收件邮箱：%s" % SUPPORT_EMAIL) in clip and "软件版本" in clip,
                   clip.replace("\n", " / ")[:220])
             check("C2 日志记录对话框一键复制本页信息成功",
                   wait_for(lambda: "对话框一键复制本页信息：成功" in read_log(d), 2) is not None)

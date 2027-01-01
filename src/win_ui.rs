@@ -668,8 +668,6 @@ unsafe fn ghost_show_locked(hwnd: HWND, ui: &mut Ui) {
 }
 
 unsafe fn show_ui_locked(hwnd: HWND, ui: &mut Ui, rt: &Arc<Runtime>) {
-    // 用户主动打开主界面：解除「仅播放当前视频」播完后的防自动连播保护，允许随后重新投屏。
-    rt.ctrl.clear_single_end_guard();
     if ui.user_visible {
         ShowWindow(hwnd, SW_RESTORE);
         SetForegroundWindow(hwnd);
