@@ -25,20 +25,23 @@ B. 锁定态界面与门禁（启动时已过试用期）：
 import ctypes
 import ctypes.wintypes as wt
 import datetime
+import http.server
 import json
 import math
 import os
 import re
 import shutil
 import socket
+import socketserver
 import subprocess
 import sys
+import threading
 import time
 import urllib.request
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
-from dlna_client import AVT, CMS, soap  # noqa: E402
+from dlna_client import AVT, CMS, soap, transport  # noqa: E402
 
 ROOT = os.path.dirname(HERE)
 EXE = os.environ.get("YCCAST_EXE") or os.path.join(ROOT, "target", "release", "YCCastReceiver.exe")
@@ -87,6 +90,8 @@ def wait_for(fn, timeout=6.0, interval=0.15):
             v = fn()
             if v:
                 return v
+        except (NameError, AttributeError, TypeError):
+            raise
         except Exception:
             pass
         time.sleep(interval)
@@ -372,6 +377,67 @@ def read_log(cfg_dir):
         return ""
 
 
+# ---------------- 本地媒体服务器（验证“到期后不拉流/不播放”） ----------------
+ID_LICENSE_COPY = 3
+_media_hits = []
+
+
+class _MediaHandler(http.server.BaseHTTPRequestHandler):
+    def log_message(self, *a):
+        pass
+
+    def do_GET(self):
+        _media_hits.append(self.path)
+        path = os.path.join(TD, os.path.basename(self.path))
+        if not os.path.isfile(path):
+            self.send_error(404)
+            return
+        size = os.path.getsize(path)
+        rng = self.headers.get("Range")
+        start = 0
+        if rng and rng.startswith("bytes="):
+            try:
+                start = int(rng.split("=")[1].split("-")[0])
+            except Exception:
+                start = 0
+        self.send_response(206 if rng else 200)
+        self.send_header("Content-Type", "video/mp4")
+        self.send_header("Content-Length", str(size - start))
+        self.send_header("Accept-Ranges", "bytes")
+        if rng:
+            self.send_header("Content-Range", "bytes %d-%d/%d" % (start, size - 1, size))
+        self.end_headers()
+        try:
+            with open(path, "rb") as f:
+                f.seek(start)
+                while True:
+                    chunk = f.read(64 * 1024)
+                    if not chunk:
+                        break
+                    self.wfile.write(chunk)
+        except Exception:
+            pass
+
+
+def start_media_server(port):
+    del _media_hits[:]
+    srv = socketserver.ThreadingTCPServer(("127.0.0.1", port), _MediaHandler)
+    srv.daemon_threads = True
+    threading.Thread(target=srv.serve_forever, daemon=True).start()
+    return srv
+
+
+def try_cast(port, http_port, name="sample_long.mp4"):
+    """模拟手机端 DLNA 投屏：SetAVTransportURI + Play，返回 (set_st, play_st, body_tail)。"""
+    uri = "http://127.0.0.1:%d/%s" % (http_port, name)
+    st1, b1 = soap("127.0.0.1", port, AVT, "SetAVTransportURI",
+                   [("InstanceID", 0), ("CurrentURI", uri), ("CurrentURIMetaData", "")])
+    if st1 != 200:
+        return st1, 0, b1
+    st2, b2 = soap("127.0.0.1", port, AVT, "Play", [("InstanceID", 0), ("Speed", 1)])
+    return st1, st2, b2
+
+
 # ============================================================================
 # A. 命令行与存储
 # ============================================================================
@@ -391,7 +457,7 @@ def test_cli_and_storage():
           json.dumps({k: info.get(k) for k in ("state", "active", "days_left", "trial_days")}, ensure_ascii=False))
     exp_trial_end = (today + datetime.timedelta(days=TRIAL_DAYS)).strftime("%Y-%m-%d")
     check("A1 试用截止日 = 今天 + 7 天", info.get("trial_end") == exp_trial_end, "%s vs %s" % (info.get("trial_end"), exp_trial_end))
-    check("A1 版本号为 1.3.0", info.get("version") == "1.3.0", info.get("version"))
+    check("A1 版本号为 1.3.1", info.get("version") == "1.3.1", info.get("version"))
     check("A1 未激活时 authorized_expire 为空", info.get("licensed_expire") == "", info.get("licensed_expire"))
 
     # --- A2. license.dat 为 DPAPI 密文 ---
@@ -589,7 +655,7 @@ def test_locked_ui():
         clip = wait_for(lambda: (lambda t: t if mc in t else "")(get_clipboard()), 3)
         clip = clip or ""
         check("B4 点击「一键复制申请信息」后剪贴板写入申请信息",
-              mc in clip and SUPPORT_EMAIL in clip and "v1.3.0" in clip and "测试投屏机" in clip,
+              mc in clip and SUPPORT_EMAIL in clip and "v1.3.1" in clip and "测试投屏机" in clip,
               "click=(%d,%d) client=%dx%d s=%.2f copy_rect=%s clip=%r" % (cx, cy, cw, ch, s, btn_copy, clip[:120]))
         check("B4 申请信息包含请求模板要素（授权申请 / 收件邮箱 / 机器码行）",
               "【投屏软件授权申请】" in clip and ("收件邮箱：%s" % SUPPORT_EMAIL) in clip and ("机器码：%s" % mc) in clip and "请根据以上机器码" in clip,
@@ -782,9 +848,33 @@ def test_badge_click():
                     statics.append(t)
             all_txt = " | ".join(statics)
             check("C2 对话框展示当前授权状态（免费试用中 · 剩余 7 天）", "当前授权状态" in all_txt and "免费试用中" in all_txt and "剩余 7 天" in all_txt, all_txt[:200])
-            check("C2 对话框展示设备名称与软件版本", "会议室大屏" in all_txt and "v1.3.0" in all_txt, all_txt[:200])
+            check("C2 对话框展示设备名称与软件版本", "会议室大屏" in all_txt and "v1.3.1" in all_txt, all_txt[:200])
             edit = user32.FindWindowExW(dlg, None, "EDIT", None)
             check("C2 对话框包含授权码输入框", bool(edit))
+            # 「一键复制本页信息」：复制机器码 / 授权状态 / 设备名称 / 版本 / 收件邮箱
+            copy_btn = user32.GetDlgItem(dlg, ID_LICENSE_COPY)
+            check("C2 对话框包含「一键复制本页信息」按钮",
+                  bool(copy_btn) and get_text(copy_btn) == "一键复制本页信息",
+                  get_text(copy_btn) if copy_btn else "无按钮")
+            set_clipboard("___sentinel___")
+            user32.PostMessageW(dlg, WM_COMMAND, ID_LICENSE_COPY, 0)
+            clip = wait_for(lambda: (lambda t: t if mc in t else "")(get_clipboard()), 3) or ""
+            check("C2 点击「一键复制本页信息」后剪贴板含机器码/授权状态/设备名称/版本/收件邮箱",
+                  mc in clip and "免费试用中" in clip and "剩余 7 天" in clip and "会议室大屏" in clip
+                  and "v1.3.1" in clip and ("收件邮箱：%s" % SUPPORT_EMAIL) in clip and "软件版本" in clip,
+                  clip.replace("\n", " / ")[:220])
+            check("C2 日志记录对话框一键复制本页信息成功",
+                  wait_for(lambda: "对话框一键复制本页信息：成功" in read_log(d), 2) is not None)
+            if copy_btn:
+                changed = wait_for(lambda: get_text(copy_btn) == "已复制本页信息", 2)
+                check("C2 复制后按钮文字变为「已复制本页信息」", bool(changed), get_text(copy_btn))
+                restored = wait_for(lambda: get_text(copy_btn) == "一键复制本页信息", 4)
+                check("C2 约 1.6 秒后按钮文字恢复为「一键复制本页信息」", bool(restored), get_text(copy_btn))
+            note_txt = static_text(dlg, 2206)
+            check("C2 对话框提示可把本页信息发送到 358167337@qq.com 申请授权码",
+                  "申请授权码" in note_txt and "一键复制本页信息" in note_txt
+                  and ("发送到邮箱 %s" % SUPPORT_EMAIL) in note_txt and "通过该邮箱发送" in note_txt,
+                  note_txt[:140])
             # 直接在此对话框粘贴授权码激活
             if edit:
                 set_text(edit, good_code)
@@ -803,6 +893,12 @@ def test_badge_click():
         if dlg2:
             txt2 = " | ".join(t for t in (static_text(dlg2, cid) for cid in range(2200, 2210)) if t)
             check("C4 对话框显示已授权状态与有效期", "已授权" in txt2 and exp_dashed in txt2, txt2[:200])
+            set_clipboard("___sentinel___")
+            user32.PostMessageW(dlg2, WM_COMMAND, ID_LICENSE_COPY, 0)
+            clip2 = wait_for(lambda: (lambda t: t if exp_dashed in t else "")(get_clipboard()), 3) or ""
+            check("C4 已授权时一键复制本页信息含有效期 30 天后的到期日",
+                  ("已授权 · 有效期至 %s" % exp_dashed) in clip2 and mc in clip2 and "会议室大屏" in clip2,
+                  clip2.replace("\n", " / ")[:200])
             user32.PostMessageW(dlg2, WM_COMMAND, 2, 0)
             check("C4 取消后对话框关闭且服务保持可用", wait_for(lambda: not user32.IsWindow(dlg2), 3) is not None
                   and soap("127.0.0.1", port, CMS, "GetProtocolInfo", [])[0] == 200)
@@ -823,6 +919,189 @@ def test_badge_click():
     shutil.rmtree(d, ignore_errors=True)
 
 
+# ============================================================================
+# D. 授权到期后无法投屏（端到端门禁验证）
+# ============================================================================
+def _stop_proc(proc):
+    try:
+        proc.terminate()
+        proc.wait(timeout=4)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+    time.sleep(0.3)
+
+
+def _blocked_cast_checks(tag, port, ip, http_port, hwnd):
+    """到期锁定态下：搜不到设备、控制动作被 705 拒绝、媒体服务器零拉流、界面回到授权页。"""
+    r = msearch(port, ip, 1.6)
+    check("%s 到期后 SSDP 不回应 M-SEARCH（手机端搜不到投屏设备）" % tag, len(r) == 0, "%d 条回复" % len(r))
+    hits0 = len(_media_hits)
+    st1, b1 = soap("127.0.0.1", port, AVT, "SetAVTransportURI",
+                   [("InstanceID", 0), ("CurrentURI", "http://127.0.0.1:%d/sample_long.mp4" % http_port), ("CurrentURIMetaData", "")])
+    check("%s 到期后 SetAVTransportURI 被拒绝（SOAP 705 Transport is locked）" % tag,
+          st1 == 500 and "705" in b1 and "Transport is locked" in b1, "status=%s body=%s" % (st1, b1[:120]))
+    st2, b2 = soap("127.0.0.1", port, AVT, "Play", [("InstanceID", 0), ("Speed", 1)])
+    check("%s 到期后 Play 被拒绝（SOAP 705），投屏无法开始" % tag, st2 == 500 and "705" in b2, "status=%s" % st2)
+    st3, _ = soap("127.0.0.1", port, AVT, "GetTransportInfo", [("InstanceID", 0)])
+    check("%s 到期后 GetTransportInfo 同样返回 705（播放通道锁定）" % tag, st3 == 500, "status=%s" % st3)
+    time.sleep(2.2)
+    new_hits = _media_hits[hits0:]
+    check("%s 到期后 2 秒内媒体服务器 0 次拉流请求（未实际播放）" % tag, len(new_hits) == 0, new_hits[:3])
+    vis = user32.IsWindowVisible(hwnd) != 0
+    style = user32.GetWindowLongW(hwnd, -16) & 0x80000000
+    check("%s 到期后主界面为普通授权页（可见、非全屏置顶播放窗口）" % tag, bool(vis) and style == 0,
+          "visible=%s style=%s" % (vis, hex(style & 0xFFFFFFFF)))
+
+
+def test_expiry_blocks_cast():
+    today = datetime.date.today()
+    now = int(time.time())
+    ip = local_ip()
+    http_port = 18123
+    srv = start_media_server(http_port)
+    try:
+        # ---------- D1. 免费试用到期：无法投屏 ----------
+        d = fresh("license_cast_trial")
+        port = 39891
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"device_name": "测试投屏机", "http_port": port}, f, ensure_ascii=False)
+        rc, info, _ = cli_info(d)
+        mc = (info or {}).get("machine_code", "")
+        check("D1 获取本机机器码", bool(mc), mc)
+        write_record(d, now - 8 * 86400, now - 8 * 86400 + 60, "")
+        proc = subprocess.Popen(
+            [EXE, "--config-dir", d, "--port", str(port), "--no-autostart"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            main_hwnd = wait_for(lambda: user32.FindWindowW(MAIN_CLASS, None), 8)
+            wait_for(lambda: "当前授权不可用" in read_log(d), 5)
+            check("D1 试用到期启动：日志记录授权不可用并锁定投屏服务",
+                  "当前授权不可用" in read_log(d) and "免费试用已到期" in read_log(d))
+            _blocked_cast_checks("D1", port, ip, http_port, main_hwnd)
+            # 对照：媒体 URL 本身可正常下载，证明 0 次拉流是投屏门禁拒绝而非媒体服务不可用
+            req = urllib.request.Request("http://127.0.0.1:%d/sample_long.mp4" % http_port, headers={"Range": "bytes=0-1023"})
+            with urllib.request.urlopen(req, timeout=3) as resp:
+                ok_media = resp.status == 206 and len(resp.read(1024)) == 1024
+            check("D1 对照：媒体服务本身可正常提供视频（拉流为 0 确因投屏被拒绝）", ok_media)
+        finally:
+            _stop_proc(proc)
+        shutil.rmtree(d, ignore_errors=True)
+
+        # ---------- D2. 已授权但授权到期（ExpiredLicense）：无法投屏，可复制本页信息重新申请 ----------
+        d = fresh("license_cast_expired")
+        port = 39892
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"device_name": "测试投屏机", "http_port": port}, f, ensure_ascii=False)
+        rc, info, _ = cli_info(d)
+        mc = (info or {}).get("machine_code", "")
+        exp = today + datetime.timedelta(days=1)
+        exp_dashed = dashed(ymd(exp))
+        code = make_code(mc, ymd(exp))
+        # 用“历史最大运行时间”推进到到期日之后（等价于时间走到了授权到期日次日）
+        write_record(d, now - 10 * 86400, now + 3 * 86400, code)
+        rc, info, _ = cli_info(d)
+        info = info or {}
+        check("D2 CLI 判定为授权已到期（expired_license / active=false）",
+              info.get("state") == "expired_license" and info.get("active") is False,
+              json.dumps({k: info.get(k) for k in ("state", "active", "licensed_expire")}, ensure_ascii=False))
+        check("D2 到期日为签发有效期 %s" % exp_dashed, info.get("licensed_expire") == exp_dashed, info.get("licensed_expire"))
+        proc = subprocess.Popen(
+            [EXE, "--config-dir", d, "--port", str(port), "--no-autostart"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            main_hwnd = wait_for(lambda: user32.FindWindowW(MAIN_CLASS, None), 8)
+            wait_for(lambda: "当前授权不可用" in read_log(d), 5)
+            check("D2 授权到期启动：日志记录授权已到期并锁定",
+                  "当前授权不可用" in read_log(d) and "授权已到期" in read_log(d),
+                  [ln for ln in read_log(d).splitlines() if "授权" in ln][:2])
+            _blocked_cast_checks("D2", port, ip, http_port, main_hwnd)
+            # 到期后仍可打开「本机信息与授权」，复制本页信息发邮件申请新授权码
+            user32.PostMessageW(main_hwnd, WM_COMMAND, 114, 0)
+            dlg = wait_for(lambda: user32.FindWindowW(DLG_CLASS, None), 5)
+            check("D2 授权到期时仍可打开「本机信息与授权」申请重新授权", bool(dlg))
+            if dlg:
+                txt = " | ".join(t for t in (static_text(dlg, cid) for cid in range(2202, 2207)) if t)
+                check("D2 对话框显示「授权已到期」与到期日", "授权已到期" in txt and exp_dashed in txt, txt[:160])
+                set_clipboard("___sentinel___")
+                user32.PostMessageW(dlg, WM_COMMAND, ID_LICENSE_COPY, 0)
+                clip = wait_for(lambda: (lambda t: t if mc in t else "")(get_clipboard()), 3) or ""
+                check("D2 到期时一键复制本页信息含机器码、到期状态与收件邮箱",
+                      mc in clip and "授权已到期" in clip and exp_dashed in clip and ("收件邮箱：%s" % SUPPORT_EMAIL) in clip,
+                      clip.replace("\n", " / ")[:200])
+                user32.PostMessageW(dlg, WM_COMMAND, 2, 0)
+                wait_for(lambda: not user32.IsWindow(dlg), 3)
+        finally:
+            _stop_proc(proc)
+        shutil.rmtree(d, ignore_errors=True)
+
+        # ---------- D3. 播放中授权到期：立即中断当前播放并锁定 ----------
+        d = fresh("license_cast_midplay")
+        port = 39893
+        with open(os.path.join(d, "config.json"), "w", encoding="utf-8") as f:
+            json.dump({"device_name": "测试投屏机", "http_port": port}, f, ensure_ascii=False)
+        trial_left = 20  # 秒：试用期在启动后约 20 秒到期
+        t0 = int(time.time())
+        write_record(d, t0 - TRIAL_DAYS * 86400 + trial_left, t0, "")
+        proc = subprocess.Popen(
+            [EXE, "--config-dir", d, "--port", str(port), "--no-autostart"],
+            cwd=ROOT, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+        )
+        try:
+            main_hwnd = wait_for(lambda: user32.FindWindowW(MAIN_CLASS, None), 8)
+            ok_ssdp = wait_for(lambda: len(msearch(port, ip, 1.2)) > 0, 8)
+            check("D3 到期前试用有效：SSDP 可被发现", bool(ok_ssdp))
+            st1, b1 = soap("127.0.0.1", port, AVT, "SetAVTransportURI",
+                           [("InstanceID", 0), ("CurrentURI", "http://127.0.0.1:%d/sample_long.mp4" % http_port), ("CurrentURIMetaData", "")])
+            st2, b2 = soap("127.0.0.1", port, AVT, "Play", [("InstanceID", 0), ("Speed", 1)])
+            check("D3 到期前可正常投屏（SetAVTransportURI / Play 返回 200）", st1 == 200 and st2 == 200,
+                  "set=%s play=%s" % (st1, st2))
+            playing = wait_for(lambda: transport("127.0.0.1", port).get("state") in ("PLAYING", "PAUSED_PLAYBACK"), 12)
+            hits_playing = len(_media_hits)
+            check("D3 到期前进入播放状态且媒体服务器已收到拉流请求",
+                  bool(playing) and hits_playing > 0, "state=%s hits=%d" % (playing, hits_playing))
+            # 等待试用到期 → 看门狗刷新授权并中断播放、切回授权页
+            locked = wait_for(lambda: "授权已到期或失效，停止当前播放并锁定投屏功能" in read_log(d), 30, interval=0.25)
+            check("D3 播放中试用到期：看门狗立即中断当前播放并锁定", bool(locked),
+                  [ln for ln in read_log(d).splitlines() if "授权" in ln][-3:])
+            check("D3 日志记录授权可用状态由 true 变为 false", "授权可用状态变更：false" in read_log(d),
+                  [ln for ln in read_log(d).splitlines() if "授权" in ln][-4:])
+            st_after, b_after = soap("127.0.0.1", port, AVT, "GetTransportInfo", [("InstanceID", 0)])
+            check("D3 到期后 GetTransportInfo 返回 500（705 Transport is locked）",
+                  st_after == 500 and "705" in b_after and "Transport is locked" in b_after,
+                  "status=%s body=%s" % (st_after, b_after[:140]))
+            hits_at_lock = len(_media_hits)
+            time.sleep(2.5)
+            check("D3 到期后 2.5 秒内媒体服务器无新增拉流（播放已真正停止）",
+                  len(_media_hits) == hits_at_lock, "lock=%d now=%d" % (hits_at_lock, len(_media_hits)))
+            st3, b3 = soap("127.0.0.1", port, AVT, "Play", [("InstanceID", 0), ("Speed", 1)])
+            check("D3 到期后再次 Play 被拒绝（SOAP 705）", st3 == 500 and "705" in b3, "status=%s" % st3)
+            st_uri, b_uri = soap("127.0.0.1", port, AVT, "SetAVTransportURI",
+                                 [("InstanceID", 0), ("CurrentURI", "http://127.0.0.1:%d/sample_long.mp4" % http_port), ("CurrentURIMetaData", "")])
+            check("D3 到期后再次 SetAVTransportURI 被拒绝（SOAP 705）", st_uri == 500 and "705" in b_uri, "status=%s" % st_uri)
+            r_after = msearch(port, ip, 1.6)
+            check("D3 到期后 SSDP 静默（搜不到设备）", len(r_after) == 0, "%d 条回复" % len(r_after))
+            ui_ok = wait_for(lambda: (user32.IsWindowVisible(main_hwnd) != 0
+                                      and (user32.GetWindowLongW(main_hwnd, -16) & 0x80000000) == 0), 6)
+            check("D3 到期后退出全屏并显示普通授权页", bool(ui_ok),
+                  "visible=%s style=%s" % (user32.IsWindowVisible(main_hwnd) != 0, hex(user32.GetWindowLongW(main_hwnd, -16) & 0xFFFFFFFF)))
+            check("D3 界面切换日志记录授权不可用", "授权状态变为不可用" in read_log(d),
+                  [ln for ln in read_log(d).splitlines() if "授权" in ln][-2:])
+        finally:
+            _stop_proc(proc)
+        shutil.rmtree(d, ignore_errors=True)
+    finally:
+        try:
+            srv.shutdown()
+            srv.server_close()
+        except Exception:
+            pass
+
+
 def main():
     if not os.path.isfile(EXE):
         print("missing exe:", EXE)
@@ -837,6 +1116,8 @@ def main():
     test_locked_ui()
     print("== C. 普通界面点击顶栏授权徽标（本机信息与输入授权码） ==", flush=True)
     test_badge_click()
+    print("== D. 授权到期后无法投屏（端到端：发现/控制/拉流/播放中到期中断） ==", flush=True)
+    test_expiry_blocks_cast()
     passed = sum(results)
     print("\nRESULT: %d/%d passed" % (passed, len(results)))
     return 0 if passed == len(results) else 1

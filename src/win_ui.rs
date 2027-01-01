@@ -17,10 +17,11 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
-    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect,
-    MonitorFromWindow,
-    ReleaseDC, ScreenToClient, SelectObject, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
-    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
+    BeginPaint, ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
+    GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromWindow, PAINTSTRUCT, RedrawWindow, ReleaseDC,
+    ScreenToClient, SelectObject, UpdateWindow, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
+    DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HDC, HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    OUT_DEFAULT_PRECIS, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SETSEL, EM_SETLIMITTEXT, WM_MOUSELEAVE};
@@ -1500,6 +1501,8 @@ unsafe extern "system" fn rename_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
 
 // ---------------- 输入授权码激活对话框 ----------------
 
+/// 授权对话框背景色（COLORREF：BGR，与主界面浅暖灰一致）。
+const LICENSE_DLG_BG: u32 = 0x00FAF6F4;
 const LICENSE_CLASS: &str = "YCCastLicenseDlg";
 const ID_LICENSE_EDIT: i32 = 2201;
 const ID_LICENSE_ERR: i32 = 2202;
@@ -1509,21 +1512,30 @@ const ID_LICENSE_DEVICE: i32 = 2205;
 const ID_LICENSE_NOTE: i32 = 2206;
 const ID_LICENSE_OK: usize = 1;
 const ID_LICENSE_CANCEL: usize = 2;
+/// 「一键复制本页信息」按钮（WM_COMMAND 控件 ID）。
+const ID_LICENSE_COPY: usize = 3;
+/// 复制成功后恢复按钮文字的定时器 ID。
+const TIMER_LICENSE_COPY: usize = 0x4C01;
+const LICENSE_COPY_LABEL: &str = "一键复制本页信息";
+const LICENSE_COPY_DONE_LABEL: &str = "已复制本页信息";
 
 struct LicenseDlgCtx {
     edit: HWND,
     err: HWND,
+    copy_btn: HWND,
     font: *mut c_void,
 }
 
-/// 打开「输入授权码激活」模态对话框。成功激活后立即刷新界面与托盘并弹出成功气泡；
-/// 失败时在对话框内显示中文原因，原有授权状态保持不变。可从授权页次按钮或托盘菜单 114 调用。
+/// 打开「本机信息与授权」模态对话框：展示本机机器码/授权状态/设备名称+版本，可
+/// 「一键复制本页信息」（发送到 358167337@qq.com 申请授权码）并输入授权码激活。
+/// 成功激活后立即刷新界面与托盘并弹出成功气泡；失败时在对话框内显示中文原因，原有授权状态保持不变。
+/// 可从授权页次按钮、托盘菜单 114 或顶栏授权徽标点击打开。
 pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
     let sc = rt.ui.lock().map(|u| u.dpi_scale).unwrap_or(1.0).clamp(0.8, 2.0);
     let px = |v: f32| -> i32 { (v * sc).round() as i32 };
     let hinst = GetModuleHandleW(std::ptr::null());
     let cls = wide(LICENSE_CLASS);
-    let bg = CreateSolidBrush(0x00FAF6F4);
+    let bg = CreateSolidBrush(LICENSE_DLG_BG);
     let wc = WNDCLASSEXW {
         cbSize: size_of::<WNDCLASSEXW>() as u32,
         style: CS_HREDRAW | CS_VREDRAW,
@@ -1540,8 +1552,10 @@ pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
     };
     let atom = RegisterClassExW(&wc);
     if atom == 0 {
+        // 必须先取错误码再释放画刷：DeleteObject 成功会把 LastError 清零，导致第二次打开误判失败。
+        let err = GetLastError();
         DeleteObject(bg as HGDIOBJ);
-        if GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        if err != ERROR_CLASS_ALREADY_EXISTS {
             return;
         }
     }
@@ -1555,11 +1569,13 @@ pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
     let x = orc.left + ((orc.right - orc.left) - w) / 2;
     let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
     let title = wide("本机信息与授权");
+    // 先以隐藏状态创建，等 WM_CREATE 建好全部子控件后再统一显示并同步强制重绘，
+    // 避免个别 DPI 环境下首次显示出现空白/黑底未绘制。
     let dlg = CreateWindowExW(
         WS_EX_DLGMODALFRAME,
         cls.as_ptr(),
         title.as_ptr(),
-        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_CLIPCHILDREN,
         x.max(0),
         y.max(0),
         w,
@@ -1574,7 +1590,15 @@ pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
     }
     EnableWindow(owner, 0);
     ShowWindow(dlg, SW_SHOW);
+    UpdateWindow(dlg);
+    RedrawWindow(
+        dlg,
+        std::ptr::null(),
+        std::ptr::null_mut(),
+        RDW_INVALIDATE | RDW_ERASE | RDW_ALLCHILDREN | RDW_UPDATENOW | RDW_FRAME,
+    );
     SetForegroundWindow(dlg);
+    SetFocus(dlg);
     let edit = GetDlgItem(dlg, ID_LICENSE_EDIT);
     if !edit.is_null() {
         SetFocus(edit);
@@ -1680,8 +1704,8 @@ unsafe extern "system" fn license_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let edit = mk("EDIT", "", st_edit, pad, px(126.0), inner_w, px(32.0), ID_LICENSE_EDIT);
             let err = mk("STATIC", "", st_static, pad, px(166.0), inner_w, px(22.0), ID_LICENSE_ERR);
             let note = format!(
-                "授权码由 {} 通过邮箱 {} 发送；尚未申请时，可在授权页点击「一键复制申请信息」发送邮件。",
-                SUPPORT_PROVIDER, SUPPORT_EMAIL
+                "申请授权码：点击「{}」，复制内容发送到邮箱 {}；授权码由 {} 通过该邮箱发送。",
+                LICENSE_COPY_LABEL, SUPPORT_EMAIL, SUPPORT_PROVIDER
             );
             mk("STATIC", &note, st_static, pad, px(192.0), inner_w, px(44.0), ID_LICENSE_NOTE);
             let by = ch - px(48.0);
@@ -1689,6 +1713,18 @@ unsafe extern "system" fn license_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let bh = px(32.0);
             let ok_x = cw - pad - bw;
             let cancel_x = ok_x - px(10.0) - bw;
+            // 左下角「一键复制本页信息」：复制本机机器码、授权状态、设备名称、版本与收件邮箱。
+            let copy_w = px(168.0);
+            let copy_btn = mk(
+                "BUTTON",
+                LICENSE_COPY_LABEL,
+                st_btn | (BS_PUSHBUTTON as u32),
+                pad,
+                by,
+                copy_w,
+                bh,
+                ID_LICENSE_COPY as i32,
+            );
             mk("BUTTON", "取消", st_btn | (BS_PUSHBUTTON as u32), cancel_x, by, bw, bh, ID_LICENSE_CANCEL as i32);
             mk(
                 "BUTTON",
@@ -1700,14 +1736,75 @@ unsafe extern "system" fn license_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
                 bh,
                 ID_LICENSE_OK as i32,
             );
-            let ctx = Box::new(LicenseDlgCtx { edit, err, font });
+            let ctx = Box::new(LicenseDlgCtx { edit, err, copy_btn, font });
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
+            0
+        }
+        WM_ERASEBKGND => {
+            let hdc = wparam as HDC;
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let br = CreateSolidBrush(LICENSE_DLG_BG);
+            if !br.is_null() {
+                FillRect(hdc, &rc, br);
+                DeleteObject(br as HGDIOBJ);
+            }
+            1
+        }
+        WM_PAINT => {
+            // 显式自绘背景：不依赖 DefWindowProc 使用类画刷擦除，保证首次显示即完整绘制。
+            let mut ps: PAINTSTRUCT = std::mem::zeroed();
+            let hdc = BeginPaint(hwnd, &mut ps);
+            let mut rc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut rc);
+            let br = CreateSolidBrush(LICENSE_DLG_BG);
+            if !br.is_null() {
+                FillRect(hdc, &rc, br);
+                DeleteObject(br as HGDIOBJ);
+            }
+            EndPaint(hwnd, &ps);
+            0
+        }
+        WM_TIMER => {
+            if wparam == TIMER_LICENSE_COPY {
+                KillTimer(hwnd, TIMER_LICENSE_COPY);
+                let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LicenseDlgCtx;
+                if !ptr.is_null() {
+                    let c = &*ptr;
+                    if !c.copy_btn.is_null() {
+                        set_ctl_text(c.copy_btn, LICENSE_COPY_LABEL);
+                    }
+                }
+            }
             0
         }
         WM_COMMAND => {
             let id = (wparam & 0xFFFF) as usize;
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LicenseDlgCtx;
             match id {
+                ID_LICENSE_COPY => {
+                    // 复制本页显示的机器码/授权状态/设备名称/软件版本/收件邮箱（与「授权申请」模板一致）。
+                    let view = rt.license.view();
+                    let device = rt.ctrl.device_name();
+                    let text = view.request_text(&device);
+                    let ok = crate::license::set_clipboard_text(&text);
+                    crate::log_info!(
+                        "对话框一键复制本页信息：{}（机器码={}）",
+                        if ok { "成功" } else { "失败" },
+                        view.machine_code
+                    );
+                    if !ptr.is_null() {
+                        let c = &*ptr;
+                        if !c.copy_btn.is_null() {
+                            set_ctl_text(
+                                c.copy_btn,
+                                if ok { LICENSE_COPY_DONE_LABEL } else { "复制失败，请重试" },
+                            );
+                            SetTimer(hwnd, TIMER_LICENSE_COPY, 1600, None);
+                        }
+                    }
+                    0
+                }
                 ID_LICENSE_OK => {
                     if !ptr.is_null() {
                         let c = &mut *ptr;
@@ -1745,6 +1842,7 @@ unsafe extern "system" fn license_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             0
         }
         WM_NCDESTROY => {
+            KillTimer(hwnd, TIMER_LICENSE_COPY);
             let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LicenseDlgCtx;
             if !ptr.is_null() {
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);

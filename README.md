@@ -64,13 +64,13 @@
 | 播放时内存（父 + VLC 子进程） | 12.3 MB + 103.4 MB ≈ 116 MB |
 | 播放 CPU（640×360 H.264 + AAC，硬解） | 约 3.0% 单核（子进程） |
 | 停止 1.5 s 后 | 子进程退出，父进程回落约 12.3 MB / 3.5 MB 私有 |
-| 安装包 | 约 31 MB（lzma2 压缩，内含便携 VLC），文件名 `PCCastTool-Rust-Setup-1.3.0.exe` |
+| 安装包 | 约 31 MB（lzma2 压缩，内含便携 VLC），文件名 `PCCastTool-Rust-Setup-1.3.1.exe` |
 | 端到端黑盒验收 | **23 / 23 PASS** |
 | 设备名称自定义（改名 / 校验 / 持久化 / 即时生效） | **12 / 12 PASS** |
 | 全屏交互测试 | **24 / 24 PASS** |
 | 播放收起与关闭稳定性 | **37 / 37 PASS** |
 | 交互优化（空格键 / 暂停覆盖层 / 播放模式 / 静默收起） | **49 / 49 PASS** |
-| 加密授权与 7 天试用（CLI / DPAPI 存储 / 到期门禁 / 一键复制 / 对话框激活 / 顶栏徽标点击） | **69 / 69 PASS** |
+| 加密授权与 7 天试用（CLI / DPAPI 存储 / 到期门禁 / 一键复制 / 对话框激活 / 顶栏徽标与对话框「一键复制本页信息」 / 到期后无法投屏端到端） | **109 / 109 PASS** |
 | 单元测试（授权验签 / 状态机 / 配置 / 协议） | **23 / 23 PASS** |
 | 安装 → 使用 → 卸载全流程 | 通过（正常流程无错误弹窗，清理完整） |
 
@@ -96,8 +96,8 @@
 
 - **锁定页**：主窗口自动显示整页授权提示（不会进入全屏），包含大字号的**本机机器码**、软件版本、设备名称、当前状态、联系邮箱，以及文案「请联系 Work Buddy 服务提供方，或发送邮件至 358167337@qq.com，获取本机专属授权码」。
 - **一键复制**：点击「一键复制申请信息」把以下模板写入剪贴板（含机器码、版本、设备名、状态、收件邮箱），直接粘贴到邮件或聊天窗口发送即可；按钮会短暂变为「已复制申请信息」。
-- **输入授权码激活**：三个入口任选其一——锁定页次按钮「输入授权码激活」、托盘菜单「输入授权码激活… / 授权信息」、**普通界面顶栏的授权徽标**（「试用剩余 N 天」或「已授权 · 至 YYYY-MM-DD」，点击即弹出「本机信息与授权」对话框）。对话框内列出本机机器码、当前授权状态、设备名称与软件版本，并提供授权码输入框；粘贴授权码后立即离线验签（可粘贴含换行的整封邮件内容），成功即恢复投屏功能并自动恢复 SSDP 通告，失败在对话框内给出中文原因（格式错误 / 签名校验失败 / 与本机不匹配 / 已过期）且不影响原状态。
-- **锁定时被禁止的行为**：所有 UPnP 控制动作（`SetAVTransportURI` / `Play` 等）返回标准 SOAP Fault **705 `Transport is locked`**；SSDP 停发 `alive`、发送 `byebye`、不回应 `M-SEARCH`（手机搜索不到该设备）；`/description.xml` 等只读描述仍可访问；空格键/F11 不响应；运行中到期（跨天或跨过试用截止时刻）会立即退出全屏、停止当前播放并切到锁定页，托盘提示一次气泡。
+- **输入授权码激活**：三个入口任选其一——锁定页次按钮「输入授权码激活」、托盘菜单「输入授权码激活… / 授权信息」、**普通界面顶栏的授权徽标**（「试用剩余 N 天」或「已授权 · 至 YYYY-MM-DD」，点击即弹出「本机信息与授权」对话框）。对话框内列出本机机器码、当前授权状态、设备名称与软件版本，并提供授权码输入框；左下角「**一键复制本页信息**」把机器码、版本、设备名、授权状态与收件邮箱一次写入剪贴板（按钮短暂变为「已复制本页信息」），底部提示「申请授权码：点击「一键复制本页信息」，复制内容发送到邮箱 358167337@qq.com；授权码由 Work Buddy 服务提供方 通过该邮箱发送。」；粘贴授权码后立即离线验签（可粘贴含换行的整封邮件内容），成功即恢复投屏功能并自动恢复 SSDP 通告，失败在对话框内给出中文原因（格式错误 / 签名校验失败 / 与本机不匹配 / 已过期）且不影响原状态。
+- **锁定时被禁止的行为**：所有 UPnP 控制动作（`SetAVTransportURI` / `Play` 等）返回标准 SOAP Fault **705 `Transport is locked`**；SSDP 停发 `alive`、发送 `byebye`、不回应 `M-SEARCH`（手机搜索不到该设备）；`/description.xml` 等只读描述仍可访问；空格键/F11 不响应；运行中到期（跨天或跨过试用截止时刻）会立即退出全屏、停止当前播放并切到锁定页，托盘提示一次气泡。`tests/test_license.py` D 部分对三种情形做端到端验证：**试用到期**、**授权到期**、**播放中到期**——到期后 SSDP 0 回复、`Play`/`SetAVTransportURI`/`GetTransportInfo` 均返回 705、媒体服务器 0 次拉流（正在播放的流立即中断且不再续拉），确认到期后用户无法投屏。
 - **授权码格式**（与 `D:\红果短剧\授权码计算器` 完全一致）：`ACPAY1.<payload_b64url>.<signature_b64url>`，`payload = <机器码>|<YYYYMMDD>`，RSA-2048 PKCS#1 v1.5 + SHA-256 签名；程序内置公钥，仅做验签，**不包含私钥**。
 - **机器码**：`SHA-256(MachineGuid|C 盘卷序列号|COMPUTERNAME|PROCESSOR_IDENTIFIER)` 前 20 位大写十六进制，5 位一组（如 `B3DFC-B9A0C-B628E-8C772`）；重装系统/换主板/换系统盘卷会变化，需重新申请。
 - **存储与防重置**：试用起始时间、最近运行时间与授权码保存在数据目录的 `license.dat`，用 **Windows DPAPI（当前用户）** 加密；默认数据目录下同时把首次运行时间镜像到 `HKCU\Software\YCCastReceiver\InstallStamp`（删除/损坏 `license.dat` 不会重置试用）。判定时间取「当前时间」与「历史最大运行时间」的较大者，**回拨系统时间不会延长试用或恢复授权**。
@@ -118,12 +118,12 @@
 
 ### 1. 安装
 
-到 [Releases](https://github.com/SZB3581/yc-cast-receiver/releases/latest) 下载 `PCCastTool-Rust-Setup-1.3.0.exe` 双击安装（需要管理员权限，用于写入 `Program Files` 与添加防火墙规则）。安装完即写入当前用户自启项，并默认放行专用/域网络防火墙；之后每次登录 Windows 它都自动在后台待命。
+到 [Releases](https://github.com/SZB3581/yc-cast-receiver/releases/latest) 下载 `PCCastTool-Rust-Setup-1.3.1.exe` 双击安装（需要管理员权限，用于写入 `Program Files` 与添加防火墙规则）。安装完即写入当前用户自启项，并默认放行专用/域网络防火墙；之后每次登录 Windows 它都自动在后台待命。
 
 静默安装：
 
 ```bat
-PCCastTool-Rust-Setup-1.3.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\YCCastReceiver" /LOG="%TEMP%\yccast_setup.log"
+PCCastTool-Rust-Setup-1.3.1.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D:\Apps\YCCastReceiver" /LOG="%TEMP%\yccast_setup.log"
 ```
 
 安装器基于 Inno Setup 7.1.1 打包；在 Windows 10 1607 上保持 32 位安装模式，规避该版本 64 位模式的 `CreateProcess 错误 87`。**无需单独安装 VLC、.NET 或 VC 运行库。**
@@ -154,7 +154,7 @@ PCCastTool-Rust-Setup-1.3.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART /DIR="D
 - 播放模式三种，可在侧栏或托盘菜单「播放模式」即时切换并持久化到 `config.json` 的 `playback_mode`：**仅播放当前投屏视频**（默认，播完自动收起至托盘待机，忽略控制端预置的下一项）/ **循环播放当前投屏视频** / **自动播放下一个视频（当前模式）**（有下一项则连播，没有则收起）
 - 暂停覆盖层：暂停时在画面中央显示抓取当前画面并做盒模糊的虚化圆形播放按钮（置顶分层弹窗、不抢焦点，点击命中真实屏幕位置），恢复播放即隐藏
 - 空格键切换播放/暂停：仅 `Playing / Buffering / Paused` 阶段生效；忽略按住不放的自动重复；键盘焦点在输入框/组合框等可编辑区域时不响应（重命名对话框拥有独立模态消息循环，空格只进入其编辑框）
-- 离线加密授权：首次安装免费试用 7 天；到期/失效后锁定投屏并显示授权页（本机机器码、状态、Work Buddy 服务提供方与 `358167337@qq.com`），支持「一键复制申请信息」与「输入授权码激活」；**普通界面顶栏的授权有效期徽标（「试用剩余 N 天」/「已授权 · 至 YYYY-MM-DD」）可点击，弹出「本机信息与授权」对话框**（查看本机机器码与授权状态、直接输入授权码）；RSA-2048 验签、DPAPI 加密 `license.dat`、注册表镜像防重置、防回拨时间；命令行 `--license-info` / `--activate`
+- 离线加密授权：首次安装免费试用 7 天；到期/失效后锁定投屏并显示授权页（本机机器码、状态、Work Buddy 服务提供方与 `358167337@qq.com`），支持「一键复制申请信息」与「输入授权码激活」；**普通界面顶栏的授权有效期徽标（「试用剩余 N 天」/「已授权 · 至 YYYY-MM-DD」）可点击，弹出「本机信息与授权」对话框**（查看本机机器码与授权状态、**一键复制本页信息**、直接输入授权码）；RSA-2048 验签、DPAPI 加密 `license.dat`、注册表镜像防重置、防回拨时间；命令行 `--license-info` / `--activate`
 - 单实例、默认开机自启、原生托盘菜单（打开界面 / 修改投屏显示名称… / 输入授权码激活… / 暂停继续 / 停止 / 播放模式 / 重连开关 / 自启开关 / 硬解开关 / 配置目录 / 日志 / 退出）
 - 托盘与主界面全中文提示，含「找不到设备」排障指引
 
@@ -215,7 +215,7 @@ cargo build --release --offline
 # 产物：target/release/YCCastReceiver.exe（约 0.9 MB）
 ```
 
-安装包：安装 Inno Setup 7 后执行 `ISCC.exe installer/YCCastReceiver.iss`，输出到 `dist/PCCastTool-Rust-Setup-1.3.0.exe`。
+安装包：安装 Inno Setup 7 后执行 `ISCC.exe installer/YCCastReceiver.iss`，输出到 `dist/PCCastTool-Rust-Setup-1.3.1.exe`。
 
 测试（Python 3 + Pillow + psutil；命令里的 `192.168.9.102` 是测试机局域网 IP，换成你本机的网卡 IP）：
 
@@ -252,10 +252,10 @@ python tests/measure.py
 python tests/test_playback_modes.py
 # → 49/49 passed
 
-# 10) 加密授权与 7 天试用（CLI/DPAPI/状态机/锁定门禁/SSDP 静默/一键复制/对话框激活/顶栏徽标点击）
+# 10) 加密授权与 7 天试用（CLI/DPAPI/状态机/锁定门禁/SSDP 静默/一键复制/对话框激活与一键复制本页信息/顶栏徽标点击/到期后无法投屏端到端）
 #     需本机存在 D:\红果短剧\授权码计算器（含私钥，仅测试签发用；可用 LICENSE_CALC_DIR 覆盖）
 python tests/test_license.py
-# → 69/69 passed
+# → 109/109 passed
 
 # 单元测试（含 SHA-256/Base64URL/验签/过期/篡改/错机码/试用 7 天/防回拨/申请文案）
 cargo test --release
@@ -293,8 +293,8 @@ tools/              图标生成与界面截图脚本（gen_icons.py / capture_s
 
 ## 版本与上架信息
 
-- 当前版本：**v1.3.0**（应用名：PC、工控机、服务器端投屏工具-rust编写；主程序 `YCCastReceiver.exe`；安装包 `PCCastTool-Rust-Setup-1.3.0.exe`）
-- 版本核对：`YCCastReceiver.exe --version > ver.txt`，输出 `PC、工控机、服务器端投屏工具-rust编写 1.3.0`
+- 当前版本：**v1.3.1**（应用名：PC、工控机、服务器端投屏工具-rust编写；主程序 `YCCastReceiver.exe`；安装包 `PCCastTool-Rust-Setup-1.3.1.exe`）
+- 版本核对：`YCCastReceiver.exe --version > ver.txt`，输出 `PC、工控机、服务器端投屏工具-rust编写 1.3.1`
 - 授权：首次安装免费试用 7 天，到期后需联系 Work Buddy 服务提供方或 `358167337@qq.com` 获取本机授权码；`YCCastReceiver.exe --license-info` 可查看本机机器码与授权状态
 - 设备名称：默认 `PC投屏工具`，可自定义（`config.json` → `device_name`，或主界面/托盘改名）
 - 上架与收费说明（收费范围、计费方式、交付内容、额外费用、运行条件、权限与数据用途、更新记录）：见 [docs/LISTING.md](docs/LISTING.md)
