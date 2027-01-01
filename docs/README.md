@@ -1,4 +1,4 @@
-# PC、工控机、服务器端投屏工具-rust编写（YCCastReceiver）v1.2.0
+# PC、工控机、服务器端投屏工具-rust编写（YCCastReceiver）v1.3.0
 
 轻量级 Windows 桌面投屏接收软件：常驻托盘、默认不弹窗；手机视频 App 在同一 Wi-Fi 下发现名为 **「PC投屏工具」**（默认显示名称，可自定义）的设备后，把视频画面和声音实时投到电脑上播放。核心服务用 **Rust 原生 Win32** 实现，仅在投屏播放期间按需启动独立的 VLC 播放子进程，空闲时几乎不占资源。
 
@@ -20,6 +20,7 @@
 - **播放模式**：侧栏与托盘菜单「播放模式」提供三种模式并即时持久化到 `config.json` 的 `playback_mode`——**仅播放当前投屏视频**（默认，播完自动收起至托盘待机）/ **循环播放当前投屏视频** / **自动播放下一个视频（当前模式）**。
 - **暂停覆盖层与空格键**：暂停时画面中央显示带虚化背景的圆形播放按钮（置顶分层弹窗，不抢焦点，点击恢复播放）；播放过程中按空格切换播放/暂停，仅在播放/暂停阶段生效，忽略按住不放的自动重复，焦点在输入框等可编辑控件时不响应。
 - **真全屏与抖音式控制栏**：收到播放任务并开始播放时自动进入真全屏，画面铺满整个屏幕、不保留底部控制区占位；全屏默认只显示画面，仅在检测到鼠标移动时显示底部控制栏，鼠标停止移动约 3 秒后自动隐藏。
+- **加密授权与 7 天免费试用**：首次安装免费试用 7 天；到期或授权失效后锁定投屏功能（UPnP 控制动作返回 705 `Transport is locked`、SSDP 静默），界面显示整页授权提示（机器码、状态、Work Buddy 服务提供方与 `358167337@qq.com`），支持「一键复制申请信息」与「输入授权码激活」；离线 RSA-2048 验签、DPAPI 加密存储（见 7.1 节）。
 
 ---
 
@@ -38,7 +39,7 @@
 
 ### 3.1 安装包
 
-运行 `dist\PCCastTool-Rust-Setup-1.2.0.exe`：
+运行 `dist\PCCastTool-Rust-Setup-1.3.0.exe`：
 
 1. 选择安装目录（默认 `C:\Program Files\YCCastReceiver`）。
 2. 附加任务默认勾选「添加 Windows 防火墙放行规则（私有/域网络）」；可按需勾选「创建桌面快捷方式」。
@@ -48,7 +49,7 @@
 
 - 写入当前用户自启项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YCCastReceiver = "<安装目录>\YCCastReceiver.exe" --autostart`（安装完即生效，不依赖程序先运行一次；程序每次启动也会按配置重新同步该值）；
 - 默认勾选并执行防火墙放行规则（仅 `private,domain` 配置文件，放行安装目录下的 `YCCastReceiver.exe`）；
-- 支持静默安装：`PCCastTool-Rust-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="目标目录"] /LOG="日志路径"`（静默模式下不会弹出「立即启动」勾选框，安装器会自动尝试后台启动一次）；覆盖安装旧版时会清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
+- 支持静默安装：`PCCastTool-Rust-Setup-1.3.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="目标目录"] /LOG="日志路径"`（静默模式下不会弹出「立即启动」勾选框，安装器会自动尝试后台启动一次）；覆盖安装旧版时会清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
 
 > 打包说明：本机为 Windows 10 1607（build 14393）。Inno Setup 7.1.1 若启用 `ArchitecturesInstallIn64BitMode` 会切换到 64 位安装器模式，在该环境下所有 `[Run]` 子进程创建都会以错误 87 失败并弹窗；因此脚本刻意保持 **32 位安装模式**（`{sys}` 指向 `SysWOW64`，`netsh/taskkill/cmd` 均为 32 位程序，实测正常），安装目录用 `{commonpf64}` 显式落到 `C:\Program Files`。末尾启动 64 位主程序时经由 32 位 `cmd.exe /c start` 间接拉起，失败也不会弹窗。
 
@@ -56,7 +57,7 @@
 
 ```text
 <安装目录>\
-  YCCastReceiver.exe      # 主程序（约 0.8 MB）
+  YCCastReceiver.exe      # 主程序（约 0.9 MB）
   vlc\                    # VLC 3.0.24 精简便携运行时（约 107 MB）
   assets\app.ico
   docs\README.md
@@ -102,6 +103,9 @@
 - 全屏交互：播放任务开始时自动进入真全屏（无边框、覆盖任务栏，视频窗口占满整屏）；全屏默认隐藏控制栏，只有鼠标移动才显示底部悬浮控制栏（不缩小视频画面），静止约 3 秒自动隐藏；`F11`/`Esc`/「退出全屏」回到普通窗口，播放不中断。
 - 播放模式：侧栏「播放模式」卡片三选一（仅播放当前投屏视频（默认）/ 循环播放当前投屏视频 / 自动播放下一个视频（当前模式）），点击即时生效并写入 `config.json`；托盘菜单「播放模式」子菜单同步。
 - 暂停覆盖层：处于暂停状态且画面可见时，在视频区正中显示虚化背景的圆形播放按钮（抓取当前画面做盒模糊后压暗，叠加半透明磨砂圆与白色播放三角），点击即恢复播放；全屏时窗口同步置顶（TOPMOST），确保浮在视频画面之上；不抢焦点、不进任务栏；恢复播放、停止、收起至托盘、离开全屏时立即隐藏。
+- 顶栏授权徽标：试用中显示绿色描边胶囊「试用剩余 N 天」；已授权显示「已授权 · 至 YYYY-MM-DD」；到期/失效时状态胶囊变为红色「未授权」。
+- 授权页（到期/失效锁定态）：主窗口自动显示且不进入全屏；顶部显示红色「未授权」胶囊，中间为圆角卡片——红色锁形图标、标题（免费试用已结束 / 授权已到期 / 授权已失效）、说明、大字号的**本机机器码**、四宫格信息（软件版本 / 设备名称 / 当前状态 / 联系邮箱 `358167337@qq.com`）、联系文案「请联系 Work Buddy 服务提供方，或发送邮件至 358167337@qq.com，获取本机专属授权码」、主按钮「一键复制申请信息」（复制成功 2.5 秒内显示「已复制申请信息」及绿色提示）、次按钮「输入授权码激活」；锁定时空格/F11 不生效，任何播放请求都不会让窗口进入全屏。
+- 输入授权码激活对话框：单行输入框（可粘贴含换行的整封邮件内容，自动去空白）、本机机器码提示、错误提示行、「取消」/「激活」按钮；激活失败在对话框内显示中文原因（例如「激活失败：授权码与本机不匹配：该码是给 XXXXX-XXXXX-XXXXX-XXXXX 签发的」）且不改变原状态；激活成功立即关闭、刷新主界面/托盘并弹出一次「授权激活成功」气泡。
 - 关闭按钮：静默最小化到后台托盘，不弹出任何气泡/提示框、不显示空白窗口、不抢焦点。
 - 快捷键：`F11` 全屏 / 退出全屏，`Esc` 退出全屏，`空格` 播放/暂停（仅 `正在投屏 / 缓冲中 / 已暂停` 阶段生效；按住不放的自动重复按键忽略；键盘焦点位于输入框等可编辑控件时不响应；重命名对话框打开时拥有独立模态消息循环，空格只输入到其编辑框）。
 
@@ -111,6 +115,7 @@
 | --- | --- |
 | 打开主界面 | 显示并置前主窗口 |
 | 修改投屏显示名称… | 打开改名对话框（与主界面「修改名称」相同，保存后立即生效并写入 `config.json`） |
+| 输入授权码激活…（已锁定时为「授权信息 / 输入授权码…」） | 打开授权对话框；已锁定时菜单首项变为「打开授权页面」，状态项显示「授权：<状态>」 |
 | 状态：… | 只读显示当前状态 |
 | 暂停投屏 / 继续播放 | 切换暂停与继续 |
 | 停止投屏 | 停止当前播放并结束播放子进程 |
@@ -170,6 +175,18 @@
 
 ---
 
+## 7.1 加密授权与免费试用
+
+1. **试用与授权状态**：首次安装自动开始 7 天免费试用（`trial`）；输入与本机机器码匹配且在有效期内的授权码后为已授权（`licensed`）；到期/失效后分别为 `expired_trial`（试用到期）、`expired_license`（授权到期）、`invalid_license`（授权失效），此时 `active=false`，投屏功能被锁定，必须重新激活才能继续使用。
+2. **授权码算法**（与 `D://红果短剧//授权码计算器` 一致）：`ACPAY1.<payload_b64url>.<signature_b64url>`，其中 `payload = <机器码>|<YYYYMMDD 到期日>`；签名为 RSA-2048 PKCS#1 v1.5 + SHA-256；程序内置公钥（`src/license.rs`），只验签、无私钥。到期日当天仍可用，次日起过期。
+3. **机器码**：`SHA-256(MachineGuid|C 盘卷序列号|COMPUTERNAME|PROCESSOR_IDENTIFIER)` 取前 20 位大写十六进制，5 位一组（如 `B3DFC-B9A0C-B628E-8C772`）。重装系统、更换主板或系统盘卷会改变机器码，需要重新申请授权码。
+4. **本机申请流程**：到期后界面显示机器码 → 点「一键复制申请信息」（写入剪贴板，模板含机器码、软件版本、设备名称、授权状态、软件名称、收件邮箱 `358167337@qq.com`）→ 粘贴发送给 Work Buddy 服务提供方或邮件至 `358167337@qq.com` → 收到授权码后点「输入授权码激活」粘贴激活。
+5. **存储与防重置**：`%APPDATA%\YCCastReceiver\license.dat` 用 Windows DPAPI（当前用户）加密保存 `first_run`、`last_run` 与授权码；默认数据目录下同时把 `first_run` 镜像到 `HKCU\Software\YCCastReceiver\InstallStamp`，删除或损坏 `license.dat` 不会重置试用。判定时间取「当前时间」与「历史最大 `last_run`」的较大者，回拨系统时间不会延长试用或恢复授权；跨过试用截止时刻/跨天时看门狗自动重新评估。
+6. **锁定时的行为**：UPnP 所有控制动作（`dispatch_soap`）返回 SOAP Fault `705 Transport is locked`；`/description.xml`、SCPD 等只读接口正常；SSDP 不回应 `M-SEARCH`、不发 `alive`、退出时发 `byebye`；已排队的启动请求被取消；运行中到期会立即停止播放并退出全屏、切换到授权页、弹一次托盘气泡；激活成功后自动恢复 SSDP 通告与 UPnP 控制，无需重启。
+7. **验收方法**：`python tests/test_license.py`（57/57 PASS，覆盖 CLI、DPAPI 密文、损坏回退、错机码/篡改/过期拒绝、状态机、到期锁定门禁、SSDP 静默、一键复制剪贴板、对话框激活与恢复、重启持久化）；`cargo test --release`（23 项单测）。
+
+---
+
 ## 8. 配置项与命令行参数
 
 详见 [CONFIG.md](CONFIG.md)。配置文件位置：`%APPDATA%\YCCastReceiver\config.json`（首次启动自动生成；JSON 损坏会备份为 `config.json.invalid` 并回落默认值）。修改后在托盘菜单「退出」再启动，或「设置 → 开机自启」重新登录即可生效。
@@ -184,7 +201,9 @@
 | `--first-run` | 启动后显示一次「已后台运行」托盘气泡 |
 | `--config-dir <目录>` | 使用指定数据目录（测试/多配置隔离） |
 | `--port <端口>` / `--http-port <端口>` | 覆盖 HTTP 监听端口（1024–65535） |
-| `--version` | 打印应用名与版本号后退出（如 `PC、工控机、服务器端投屏工具-rust编写 1.2.0`；GUI 子系统程序需重定向输出，如 `YCCastReceiver.exe --version > ver.txt`） |
+| `--version` | 打印应用名与版本号后退出（如 `PC、工控机、服务器端投屏工具-rust编写 1.3.0`；GUI 子系统程序需重定向输出，如 `YCCastReceiver.exe --version > ver.txt`） |
+| `--license-info`（别名 `--license-status`） | 不建窗口，输出一行 JSON：`ok / machine_code / state / active / days_left / trial_days / expire / trial_end / licensed_expire / reason / version` 后退出（退出码 0） |
+| `--activate <授权码>` | 不建窗口，校验并写入授权码；成功输出 JSON（`ok=true`）退出码 0，失败输出含 `error` 字段的 JSON 退出码 2，原状态不变 |
 | `--player-worker --hwnd <h> --vlc-dir <d> [--caching-ms n] [--hardware-decode 0|1]` | 内部播放子进程入口，不应手动调用 |
 
 数据文件：
@@ -193,6 +212,7 @@
 | --- | --- |
 | `%APPDATA%\YCCastReceiver\config.json` | 配置 |
 | `%APPDATA%\YCCastReceiver\identity.txt` | 持久 UUID（设备 UDN） |
+| `%APPDATA%\YCCastReceiver\license.dat` | 授权/试用记录（DPAPI 加密的 `first_run` / `last_run` / `license`）；默认目录另镜像首次运行时间到 `HKCU\Software\YCCastReceiver\InstallStamp` |
 | `%APPDATA%\YCCastReceiver\logs\receiver.log` | 运行日志（单文件超过 2 MB 时启动时轮转为 `receiver.old.log`） |
 | `%TEMP%\YCCastWorker\receiver.log` | 播放子进程日志（辅助排查） |
 
@@ -213,7 +233,7 @@
 
 - **自动重连**：默认开启，最多 3 次，首次等待 1.2 s 后按 1.2 s × 次数递增；重连时尽量从上次播放位置续播（`start_ms`）；恢复播放并稳定 4 s 后重试计数清零。
 - **提前结束判定**：点播流（已知时长）在 `当前位置 + 1.5 s < 总时长` 时收到结束事件，按连接中断处理并重连，而不是当作正常播完。
-- **UPnP 错误码**：非法参数 402、未知动作 401、非法 InstanceID 720、当前状态不可用 701、非法 Seek 模式 710、非法 Seek 目标 711、不支持的 URI 714；SOAP 错误以标准 UPnP Fault（HTTP 500）返回。
+- **UPnP 错误码**：非法参数 402、未知动作 401、非法 InstanceID 720、当前状态不可用 701、非法 Seek 模式 710、非法 Seek 目标 711、不支持的 URI 714、**授权不可用 705 `Transport is locked`**；SOAP 错误以标准 UPnP Fault（HTTP 500）返回。
 
 ---
 
@@ -244,6 +264,7 @@
 | 开机自启 | 默认写入 `HKCU\...\Run\YCCastReceiver = "<exe>" --autostart`；`auto_start=false` 后对应值被删除 |
 | 界面 | 空闲态与播放态界面正常渲染（深色自绘 UI）；播放时视频画面显示，DIDL 标题可解析显示，进度条/时间/状态同步 |
 | 真全屏与控制栏 | 播放任务开始后自动进入真全屏（`WS_POPUP` 铺满整屏，视频窗口 = 整屏矩形）；进入全屏默认隐藏控制栏；鼠标移动显示底部悬浮控制栏（不改变全屏画面尺寸）；鼠标静止约 3 秒自动隐藏；点击控制栏暂停/播放生效；`Esc` 退出全屏后播放继续且本次播放不再自动全屏（`tests/test_fullscreen_ui.py` 24/24 PASS） |
+| 加密授权与 7 天试用 | `tests/test_license.py` **57/57 PASS**：首次运行为 7 天试用；`license.dat` 为 DPAPI 密文且可解密回 JSON、损坏不崩溃；空串/畸形/截断/篡改签名/错机码/过期授权码均被拒绝（退出码 2 与中文原因）；合法授权码激活成功并持久化（跨进程重启仍为 licensed）；预置 DPAPI 记录验证 expired_trial / expired_license / invalid_license / 有效授权覆盖过期试用 / 回拨时间仍锁定；锁定态自动显示主窗口（非全屏）、`description.xml` 可读、UPnP 控制动作返回 705、SSDP 不回应 M-SEARCH；点击「一键复制申请信息」后剪贴板含机器码/版本/设备名/收件邮箱；「输入授权码激活」对话框拒绝无效码并提示中文原因，正确码激活后关闭并恢复 UPnP 200 与 SSDP 通告，重启后保持 licensed；`cargo test --release` 23 项单测通过 |
 | 播放收起与关闭稳定性 | 播放中拖动进度条松手后界面保持响应；播放中/待机点击关闭按钮 2–14 ms 内完成并隐藏到托盘；全屏播放时关闭快速退出全屏与置顶并后台继续；播放结束/停止后自动收起至托盘待机，主窗口与视频宿主均不可见、非全屏非置顶（`tests/test_playback_cleanup.py` 37/37 PASS）；另实测强杀主进程 1 s 内播放子进程被 Job 对象自动回收、无孤儿残留 |
 
 ### 10.2 资源实测（空闲：默认隐藏、无投屏；本机 24 逻辑核）
@@ -262,7 +283,7 @@
 
 > 结论：空闲时保持 10 MB 级内存与 0.1% 单核级 CPU；播放时内存主要由 VLC 子进程占用，停止即释放。
 
-### 10.3 安装包实测（历史记录：2026-12-30，`dist\PCCastTool-Rust-Setup-1.2.0.exe`，约 31.4 MB）
+### 10.3 安装包实测（历史记录：v1.2.0，2026-12-30，`dist\PCCastTool-Rust-Setup-1.2.0.exe`，约 31.4 MB）
 
 | 步骤 | 实测结果 |
 | --- | --- |
@@ -275,7 +296,18 @@
 | 卸载（`unins000.exe /VERYSILENT`） | 进程被结束；`C://Program Files\YCCastReceiver` 目录删除；开始菜单文件夹与快捷方式删除；`Run` 值删除；防火墙规则删除；卸载注册表项删除（首次调用因文件占用返回 1，重试一次退出码 0 且清理完整） |
 | 残留 | 仅 `%APPDATA%\YCCastReceiver`（用户配置/日志，按设计保留） |
 
-> 历史版本：v1.0.0 安装包（`YCCastReceiver-Setup-1.0.0.exe`，2026-12-26）同样通过静默安装/卸载与 23/23 验收；v1.1.0 起安装包更名为 `PCCastTool-Rust-Setup-1.2.0.exe`（v1.2.0 为 `PCCastTool-Rust-Setup-1.2.0.exe`），覆盖安装时自动清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
+### 10.4 安装包实测（v1.3.0，2027-01-01，`dist\PCCastTool-Rust-Setup-1.3.0.exe`，约 31.4 MB）
+
+| 步骤 | 实测结果 |
+| --- | --- |
+| 静默安装（覆盖升级） | `/VERYSILENT /SUPPRESSMSGBOXES /NORESTART` 退出码 0，无错误弹窗；装入 `C:\Program Files\YCCastReceiver`：`YCCastReceiver.exe` 922,112 字节、`assets`、`vlc`、`docs`（`README.md` 已含 v1.3.0 授权说明）、`unins000.exe` 齐全 |
+| 版本与授权核对 | `YCCastReceiver.exe --version` → `PC、工控机、服务器端投屏工具-rust编写 1.3.0`；全新数据目录 `--license-info` 输出 `trial / active=true / days_left=7 / trial_end=2027-01-08 / version=1.3.0` |
+| 已安装副本功能回归 | 以 `YCCAST_EXE="C:\Program Files\YCCastReceiver\YCCastReceiver.exe"` 运行 `tests/test_license.py` → **57/57 PASS**（已安装二进制同样通过 CLI、DPAPI 存储、到期锁定门禁、SSDP 静默、一键复制、对话框激活与恢复全流程） |
+| 卸载（`unins000.exe /VERYSILENT`） | 退出码 0；程序目录、开始菜单分组、防火墙规则（`netsh advfirewall firewall show rule` 无匹配）、`HKCU\...\Run\YCCastReceiver`（查询值不存在）均已清除；`%APPDATA%\YCCastReceiver` 按设计保留 |
+
+> 静默安装会自动后台启动一次主程序（`--first-run`）；在已安装副本上跑自动化测试前需先结束该实例（单实例互斥会拦截新的测试实例）。
+
+> 历史版本：v1.0.0 安装包（`YCCastReceiver-Setup-1.0.0.exe`，2026-12-26）同样通过静默安装/卸载与 23/23 验收；v1.1.0 起安装包更名为 `PCCastTool-Rust-Setup-<版本>.exe`（v1.2.0 为 `PCCastTool-Rust-Setup-1.2.0.exe`，v1.3.0 为 `PCCastTool-Rust-Setup-1.3.0.exe`），覆盖安装时自动清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
 
 
 > 环境限制说明：本机在自动化会话（受限沙箱）中运行安装器时，**32 位进程无法拉起 64 位程序**（连 `SysWOW64\cmd.exe` 启动 `notepad.exe` 副本都会被拒），因此安装器末尾「立即后台启动」一步在沙箱会话里不会真正拉起进程（但不会报错，自启项已写好，注销/重启或正常双击开始菜单图标即可运行）。在桌面正常双击安装包（不在沙箱里）时 `cmd /c start` 可正常拉起主程序。首次实测时若看到 `CreateProcess 失败；错误代码 87` 弹窗，即旧版脚本启用了 64 位安装模式所致，已在当前脚本中规避。
@@ -286,7 +318,7 @@
 
 | 编号 | 验收项 | 操作/检查方法 | 通过标准 |
 | --- | --- | --- | --- |
-| A1 | 安装与卸载 | 双击运行 `dist\PCCastTool-Rust-Setup-1.2.0.exe` 完成安装（或 `/?` 查看静默参数）；确认 `C://Program Files\YCCastReceiver`、开始菜单「PC、工控机、服务器端投屏工具-rust编写」、`HKCU\...\Run\YCCastReceiver`、`netsh advfirewall firewall show rule name="PC、工控机、服务器端投屏工具-rust编写"`；再执行开始菜单里的卸载 | 安装全程无错误弹窗；上述四项均存在/生效；卸载后进程结束、程序目录/开始菜单/自启项/防火墙规则全部清除（配置日志 `%APPDATA%\YCCastReceiver` 保留） |
+| A1 | 安装与卸载 | 双击运行 `dist\PCCastTool-Rust-Setup-1.3.0.exe` 完成安装（或 `/?` 查看静默参数）；确认 `C://Program Files\YCCastReceiver`、开始菜单「PC、工控机、服务器端投屏工具-rust编写」、`HKCU\...\Run\YCCastReceiver`、`netsh advfirewall firewall show rule name="PC、工控机、服务器端投屏工具-rust编写"`；再执行开始菜单里的卸载 | 安装全程无错误弹窗；上述四项均存在/生效；卸载后进程结束、程序目录/开始菜单/自启项/防火墙规则全部清除（配置日志 `%APPDATA%\YCCastReceiver` 保留） |
 | A2 | 默认隐藏启动 | 无参数启动或重启电脑登录后观察 | 不弹出主界面，托盘出现图标，任务管理器仅一个 `YCCastReceiver.exe` 且内存约 10–15 MB |
 | A3 | 开机自启 | 安装后首次启动，注销/重启 Windows 并登录（或查看 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YCCastReceiver`） | 无需手动打开即已驻留托盘；注册表值为 `"<安装目录>\YCCastReceiver.exe" --autostart` |
 | A4 | 自定义设备名 | 主界面点「修改名称」或托盘菜单「修改投屏显示名称…」输入新名称并保存；浏览器打开 `/description.xml`；手机投屏列表查看；再点「恢复默认」 | 默认显示 **PC投屏工具**；保存后 `friendlyName`、窗口标题、界面文案立即变为新名称并写入 `config.json` 的 `device_name`；空名称被拒绝；「恢复默认」还原 **PC投屏工具** |
@@ -304,6 +336,7 @@
 | A16 | 播放收起与关闭稳定性 | 运行 `python tests/test_playback_cleanup.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 37/37 passed`：拖动进度条松手不卡死；播放中/全屏/待机点击关闭按钮 1 秒内完成并保持响应；播放结束或停止后自动收起至托盘待机，主窗口与视频宿主均不可见、非全屏且非置顶 |
 | A17 | 设备名自定义自动化 | 运行 `python tests/test_device_name.py`（自动启动被测程序并使用独立配置目录） | 输出 `RESULT: 12/12 passed`：配置预置名称规范化、改名对话框、空名称拒绝、`friendlyName`/标题/配置即时同步、恢复默认 |
 | A18 | 交互优化自动化（空格键 / 暂停覆盖层 / 播放模式 / 静默收起 / 默认值） | 运行 `python tests/test_playback_modes.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 49/49 passed`：默认 `auto_start=true` 与 `playback_mode=single`；关闭无气泡静默最小化；空格键暂停/恢复、按住重复不触发、待机不触发；暂停中央虚化按钮在全屏/普通窗口均居中显示、全屏时置顶且可点中、点击恢复播放；仅播放当前播完自动收起且不播下一项；循环重播进度回绕；自动下一个切换下一视频 |
+| A19 | 加密授权与 7 天试用 | 运行 `python tests/test_license.py`（需本机存在 `D://红果短剧//授权码计算器`，可用 `LICENSE_CALC_DIR` 指定）与 `cargo test --release` | `test_license.py` 输出 `RESULT: 57/57 passed`；单测输出 `23 passed`：首次安装 7 天试用、`license.dat` 为 DPAPI 密文、错机码/篡改/过期授权码被拒绝、到期后 SOAP 705 且 SSDP 静默、一键复制含机器码与 `358167337@qq.com`、对话框激活后恢复并可持久化 |
 
 ---
 
@@ -318,6 +351,7 @@
 - **播放器内核随包体积**：为兼容常见 MP4/HLS/TS/MKV 等格式，随包保留 VLC 大部分解码/解复用/输出插件（约 107 MB），安装包体积相应较大；运行内存与 CPU 在空闲时不受影响。
 - **单播放会话**：同一时刻只服务一个播放器实例；新的 `SetAVTransportURI` 会替换当前投屏。
 - **系统要求**：VLC 3.0.24 为 64 位版本，因此仅支持 64 位 Windows 10/11；更老的 Windows 7/8 未验证。
+- **授权与机器码**：授权码与本机机器码绑定，重装系统、更换主板或系统盘卷后机器码会变化，需要重新申请授权码；授权为离线校验，不依赖网络，也无法在程序内自助解绑或迁移。
 
 ---
 
@@ -337,15 +371,16 @@ src/
   events.rs        GENA 订阅表与 NOTIFY 发送
   ssdp.rs          SSDP 发现、alive/byebye、网卡监听
   controller.rs    状态机、看门狗、重连、播放子进程管理
+  license.rs       离线加密授权：机器码、RSA-2048 验签、DPAPI 存储、7 天试用与状态机、剪贴板
   player_worker.rs 播放子进程：动态加载 libVLC、事件回调、JSON 命令
   win_ui.rs        原生 Win32 窗口、托盘、菜单、输入、全屏、宿主窗口
   ui_paint.rs      GDI 自绘界面与布局、命中测试
   scpd/*.xml       AVTransport / RenderingControl / ConnectionManager 服务描述
 assets/            图标（由 tools/gen_icons.py 生成）
 vendor/vlc/        便携 VLC 3.0.24 运行时（libvlc.dll、libvlccore.dll、plugins）
-tests/             黑盒验收脚本、媒体素材生成器、资源测量、断线/限速测试服务器
+tests/             黑盒验收脚本、媒体素材生成器、资源测量、断线/限速测试服务器、授权测试 test_license.py
 installer/         Inno Setup 安装脚本 YCCastReceiver.iss
-docs/              本说明与 CONFIG.md
+docs/              本说明与 CONFIG.md、界面截图（含 locked.png / license_dialog.png）
 ```
 
 构建（Windows，Rust GNU 工具链 `stable-x86_64-pc-windows-gnu`）：
@@ -358,7 +393,7 @@ cargo build --release --offline
 
 - 仅依赖 crates：`serde_json`、`roxmltree`、`winreg`、`if-addrs`、`socket2`、`time`、`windows-sys`；不使用 C/C++ 构建脚本。
 - 图标生成：`python tools/gen_icons.py`（需要 Pillow）。
-- 安装包编译：安装 Inno Setup 6/7 后执行 `ISCC.exe installer\YCCastReceiver.iss`，输出到 `dist\PCCastTool-Rust-Setup-1.2.0.exe`。
+- 安装包编译：安装 Inno Setup 6/7 后执行 `ISCC.exe installer\YCCastReceiver.iss`，输出到 `dist\PCCastTool-Rust-Setup-1.3.0.exe`。
 - 测试素材生成：`python tests/gen_test_avi.py testdata/sample.avi 12` 生成 MJPEG+PCM 的 AVI，再用 ffmpeg 转成 `testdata/sample_ff.mp4`（H.264+AAC）。`testdata/` 为测试产物，不随安装包发布。
 
 ---
@@ -367,4 +402,4 @@ cargo build --release --offline
 
 - **VLC media player 3.0.24（Windows 64-bit 便携版）**：随包提供未修改的 `libvlc.dll`、`libvlccore.dll` 及 `plugins` 子集（为减小体积移除了 GUI、可视化、服务发现、推流/封装输出等与视频播放渲染无关的插件目录）；版权与许可文件见安装目录 `vlc\COPYING.txt`、`vlc\AUTHORS.txt`。VLC 主体以 GNU GPL v2+ / LGPL v2.1+ 发布；本软件通过独立子进程与 stdin/stdout 管道调用 libVLC，不静态链接 VLC 代码。
 - **本项目代码**：MIT License（见 `Cargo.toml`、`LICENSE`）。
-- **软件本体与付费服务**：客户端软件本体按 MIT 许可免费提供、源码公开；付费的是本专家提供的咨询/排障/配置服务（详见 `docs/LISTING.md`），软件内无任何内购、订阅校验或额外收费项。
+- **软件本体与授权**：客户端源码按 MIT 许可公开；已编译发行的安装包自 v1.3.0 起采用「首次安装免费试用 7 天 + 离线授权码」模式，试用到期后需向 Work Buddy 服务提供方或 `358167337@qq.com` 申请本机授权码方可继续使用；授权为离线校验，软件内无内购支付、无联网订阅校验（详见 `docs/LISTING.md`）。

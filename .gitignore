@@ -20,3 +20,6 @@ __pycache__/
 
 # 工作区本地记忆
 /.workbuddy/
+
+# 授权冒烟/临时目录
+/tmp_lic_smoke/

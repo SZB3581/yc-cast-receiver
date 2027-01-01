@@ -1,6 +1,7 @@
 //! 投屏状态机：UPnP 传输状态、UI 阶段、播放子进程生命周期、看门狗与自动重连。
 use crate::config::{log_dir_in, Config, PlaybackMode};
 use crate::events::{build_avt_event, build_rcs_event, EventManager, EventService};
+use crate::license::{LicenseManager, LicenseView};
 use crate::util::{
     format_upnp_time, parse_http_url, parse_upnp_time, redact_url, rewrite_loopback_url, url_filename,
     url_host, xml_escape, DEVICE_TYPE, SERVICE_CMS, SERVICE_AVT, SERVICE_RCS, SSDP_ADDR,
@@ -82,6 +83,8 @@ pub struct Snapshot {
     pub http_port: u16,
     pub uri_host: String,
     pub render_needed: bool,
+    /// 授权/试用状态（到期或失效后 active=false，界面显示授权页并锁定投屏功能）。
+    pub license: LicenseView,
 }
 
 pub struct UpnpError {
@@ -153,6 +156,8 @@ pub struct Controller {
     pub vlc_dir: PathBuf,
     /// 子进程 Job 对象：主进程退出/崩溃时由系统自动终止全部播放子进程，避免孤儿进程留下黑框或占用音频。
     job_handle: isize,
+    /// 离线授权与试用管理。
+    pub license: Arc<LicenseManager>,
 }
 
 /// 创建 KILL_ON_JOB_CLOSE 的匿名 Job 对象；失败返回 0（退化为仅靠显式 kill + stdin EOF 退出）。
@@ -179,7 +184,7 @@ fn create_worker_job() -> isize {
 }
 
 impl Controller {
-    pub fn new(cfg: Config, uuid: String, http_port: u16, config_dir: PathBuf, config_path: PathBuf, events: Arc<EventManager>) -> Arc<Self> {
+    pub fn new(cfg: Config, uuid: String, http_port: u16, config_dir: PathBuf, config_path: PathBuf, events: Arc<EventManager>, license: Arc<LicenseManager>) -> Arc<Self> {
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("YCCastReceiver.exe"));
         let vlc_dir = resolve_vlc_dir(&exe_path);
         let now = Instant::now();
@@ -229,6 +234,7 @@ impl Controller {
             exe_path,
             vlc_dir,
             job_handle: create_worker_job(),
+            license,
         })
     }
 
@@ -284,7 +290,13 @@ impl Controller {
             http_port: self.http_port,
             uri_host: url_host(&g.uri),
             render_needed,
+            license: self.license.view(),
         }
+    }
+
+    /// 当前是否处于可用授权状态（试用期内或已授权且未到期）。
+    pub fn is_licensed(&self) -> bool {
+        self.license.is_active()
     }
 
     pub fn config(&self) -> Config {
@@ -423,8 +435,10 @@ impl Controller {
             if self.shutdown.load(Ordering::SeqCst) || !g.pending_launch {
                 return;
             }
-            if g.uri.is_empty() {
+            if g.uri.is_empty() || !self.license.is_active() {
                 g.pending_launch = false;
+                g.phase = Phase::Idle;
+                g.detail = "授权已到期，请激活后使用".into();
                 return;
             }
             g.pending_launch = false;
@@ -841,6 +855,26 @@ impl Controller {
         if self.shutdown.load(Ordering::SeqCst) {
             return;
         }
+        // 授权巡检：跨天/试用到期/授权到期时刷新状态；一旦不可用立即停止播放并通知界面切换到授权页。
+        let license_changed = self.license.refresh();
+        if !self.license.is_active() {
+            let busy = {
+                let g = self.state.lock().unwrap();
+                g.worker_active
+                    || g.pending_launch
+                    || matches!(
+                        g.phase,
+                        Phase::Connecting | Phase::Playing | Phase::Buffering | Phase::Paused | Phase::Reconnecting
+                    )
+            };
+            if busy {
+                crate::log_warn!("授权已到期或失效，停止当前播放并锁定投屏功能");
+                let _ = self.stop();
+            }
+        }
+        if license_changed {
+            self.notify_ui();
+        }
         let now = Instant::now();
         let mut failure: Option<(u64, &'static str)> = None;
         let mut wake_launch = false;
@@ -1015,6 +1049,9 @@ impl Controller {
     }
 
     pub fn play(&self) -> Result<(), UpnpError> {
+        if !self.license.is_active() {
+            return Err(UpnpError::new(705, "Transport is locked"));
+        }
         let mut send_resume = false;
         let mut need_launch = false;
         let gen;

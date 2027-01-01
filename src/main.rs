@@ -5,6 +5,7 @@ mod config;
 mod controller;
 mod events;
 mod identity;
+mod license;
 mod logging;
 mod player_worker;
 mod ssdp;
@@ -40,6 +41,8 @@ struct Args {
     caching_ms: u32,
     hardware_decode: bool,
     version: bool,
+    license_info: bool,
+    activate: Option<String>,
 }
 
 fn parse_args() -> Args {
@@ -88,6 +91,13 @@ fn parse_args() -> Args {
                     i += 1;
                 }
             }
+            "--license-info" | "--license-status" => a.license_info = true,
+            "--activate" => {
+                if i + 1 < raw.len() {
+                    a.activate = Some(raw[i + 1].clone());
+                    i += 1;
+                }
+            }
             "--version" => a.version = true,
             "--help" | "-h" => {}
             _ => {}
@@ -102,6 +112,30 @@ fn main() {
     if args.version {
         // 付费上架/发布核对用：输出完整应用名与版本号（GUI 子系统程序在控制台重定向时可见）。
         println!("{} {}", APP_NAME, APP_VERSION);
+        return;
+    }
+    // 授权命令行（脚本、运维与自动化测试使用，不创建窗口）：
+    //   --license-info                 输出本机机器码、授权状态与到期日（JSON 一行）
+    //   --activate <授权码>            校验并写入授权码，成功退出码 0，失败 2
+    if args.license_info || args.activate.is_some() {
+        let data_dir = args.config_dir.clone().unwrap_or_else(config::default_data_dir);
+        let _ = fs::create_dir_all(&data_dir);
+        logging::init(&log_dir_in(&data_dir));
+        let mgr = license::LicenseManager::init(&data_dir, args.config_dir.is_none());
+        if let Some(code) = &args.activate {
+            let res = mgr.activate(code);
+            let v = mgr.view();
+            let out = match &res {
+                Ok(_) => license_json(&v, true, None),
+                Err(e) => license_json(&v, false, Some(e)),
+            };
+            println!("{}", out);
+            if res.is_err() {
+                std::process::exit(2);
+            }
+            return;
+        }
+        println!("{}", license_json(&mgr.view(), true, None));
         return;
     }
     if args.worker {
@@ -129,6 +163,26 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+fn license_json(v: &license::LicenseView, ok: bool, error: Option<&str>) -> String {
+    let mut obj = serde_json::json!({
+        "ok": ok,
+        "machine_code": v.machine_code,
+        "state": v.state.as_str(),
+        "active": v.active,
+        "days_left": v.days_left,
+        "trial_days": v.trial_days,
+        "expire": v.expire_date(),
+        "trial_end": v.trial_end_date(),
+        "licensed_expire": v.licensed_expire_date(),
+        "reason": v.reason,
+        "version": APP_VERSION,
+    });
+    if let Some(e) = error {
+        obj["error"] = serde_json::Value::String(e.to_string());
+    }
+    obj.to_string()
 }
 
 fn run_app(args: Args) -> Result<(), String> {
@@ -171,6 +225,11 @@ fn run_app(args: Args) -> Result<(), String> {
         }
     }
 
+    // 离线授权 / 7 天免费试用（与 config.json 分离存放于 license.dat，DPAPI 加密）。
+    let license = license::LicenseManager::init(&data_dir, args.config_dir.is_none());
+    if !license.is_active() {
+        crate::log_warn!("当前授权不可用：{}；投屏服务将锁定直至重新授权", license.view().short_status());
+    }
     let uuid = identity::load_or_create_uuid(&data_dir.join("identity.txt"));
     let (listener, actual_port) = upnp::bind_http(cfg.http_port)
         .map_err(|e| format!("HTTP 端口绑定失败（起始端口 {}）：{}", cfg.http_port, e))?;
@@ -178,12 +237,20 @@ fn run_app(args: Args) -> Result<(), String> {
         crate::log_warn!("端口 {} 不可用，已改用 {}；请在防火墙中放行本程序", cfg.http_port, actual_port);
     }
     let events = Arc::new(EventManager::new());
-    let ctrl = Controller::new(cfg.clone(), uuid.clone(), actual_port, data_dir.clone(), config_path.clone(), events);
+    let ctrl = Controller::new(
+        cfg.clone(),
+        uuid.clone(),
+        actual_port,
+        data_dir.clone(),
+        config_path.clone(),
+        events,
+        license.clone(),
+    );
     controller::register_controller(&ctrl);
     let local_ip = ssdp::primary_ipv4().map(|ip| ip.to_string()).unwrap_or_default();
     // 仅 --first-run（安装完成后首次启动）或旧配置损坏重建时显示一次性就绪气泡。
     let first_run = args.first_run || created;
-    let rt = win_ui::Runtime::new(ctrl.clone(), data_dir.clone(), args.show, first_run, local_ip);
+    let rt = win_ui::Runtime::new(ctrl.clone(), data_dir.clone(), args.show, first_run, local_ip, license.clone());
 
     crate::log_info!(
         "{} v{} 启动；设备名称=「{}」；数据目录={}；端口={}；参数 show={} first_run={} no_autostart={}",
@@ -211,6 +278,7 @@ fn run_app(args: Args) -> Result<(), String> {
     let holder = ssdp_holder.clone();
     let ctrl_hook = ctrl.clone();
     let uuid_hook = uuid.clone();
+    let license_hook = license.clone();
     let advertise = cfg.advertise_interval_secs;
     let on_ready = move || {
         // HTTP 服务
@@ -220,7 +288,7 @@ fn run_app(args: Args) -> Result<(), String> {
             .spawn(move || upnp::serve(listener, http_ctrl))
             .ok();
         // SSDP 发现
-        let s = SsdpService::start(actual_port, uuid_hook.clone(), advertise);
+        let s = SsdpService::start(actual_port, uuid_hook.clone(), advertise, license_hook.clone());
         *holder.lock().unwrap() = Some(s);
         // 看门狗：每 250ms 检查首帧超时/播放卡死/待执行重连
         let wd = ctrl_hook.clone();
@@ -233,7 +301,11 @@ fn run_app(args: Args) -> Result<(), String> {
                 }
             })
             .ok();
-        crate::log_info!("服务已启动，等待手机发现设备「{}」", ctrl_hook.device_name());
+        crate::log_info!(
+            "服务已启动，等待手机发现设备「{}」（授权状态：{}）",
+            ctrl_hook.device_name(),
+            license_hook.view().short_status()
+        );
     };
 
     let result = win_ui::run(rt.clone(), on_ready);

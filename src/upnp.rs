@@ -422,6 +422,10 @@ fn soap_response(service: Service, action: &str, outs: &[(&str, String)]) -> Str
 }
 
 fn dispatch_soap(ctrl: &Arc<Controller>, service: Service, body: &str, client_ip: &str) -> Result<String, UpnpError> {
+    // 授权到期/失效时拒绝所有 UPnP 控制动作（调用方会收到标准 SOAP Fault 705 Transport is locked）。
+    if !ctrl.is_licensed() {
+        return Err(UpnpError::new(705, "Transport is locked"));
+    }
     if body.len() > 256 * 1024 {
         return Err(UpnpError::new(402, "Invalid Args"));
     }

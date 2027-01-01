@@ -28,6 +28,8 @@
 
 > 超出范围的数值会被钳制到边界；类型不符的字段忽略并使用默认值。`http_port` 低于 1024 会被忽略。
 
+> 授权/试用记录**不在** `config.json` 中：它单独保存在 `%APPDATA%\YCCastReceiver\license.dat`（Windows DPAPI 当前用户加密的 `first_run` / `last_run` / `license`），首次运行时间另镜像到 `HKCU\Software\YCCastReceiver\InstallStamp`。删除 `config.json` 不会重置试用；删除或修改 `license.dat` 也无法重置试用（会回退到注册表中的首次运行时间），授权码修改后 DPAPI 解密失败按无效处理。可用 `YCCastReceiver.exe --license-info` 查看当前授权状态，`--activate <授权码>` 写入授权码。
+
 ## 默认配置示例
 
 ```json

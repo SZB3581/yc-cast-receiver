@@ -72,6 +72,10 @@ pub struct Layout {
     /// 侧栏「播放模式」卡片与三行选项（无侧栏或全屏时为零矩形）。
     pub mode_card: RECT,
     pub mode_rows: [RECT; 3],
+    /// 授权不可用（试用到期/授权到期/授权失效）时显示整页授权提示，仅以下两个按钮可点。
+    pub locked: bool,
+    pub btn_copy: RECT,
+    pub btn_activate: RECT,
 }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
@@ -130,6 +134,9 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
     let cw = cw.max(320);
     let ch = ch.max(240);
     let base = base.max(0.75);
+    // 授权不可用时一律以普通窗口展示整页授权提示（不进入全屏布局）。
+    let locked = !snap.license.active;
+    let fullscreen = fullscreen && !locked;
     // 重试按钮在舞台中心偏下。
     if fullscreen {
         let s = base
@@ -187,6 +194,9 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
             rename_btn: rc(0, 0, 0, 0),
             mode_card: rc(0, 0, 0, 0),
             mode_rows: [rc(0, 0, 0, 0); 3],
+            locked: false,
+            btn_copy: rc(0, 0, 0, 0),
+            btn_activate: rc(0, 0, 0, 0),
         };
     }
 
@@ -248,7 +258,11 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
     };
     let mode_card = sidebar.map(|side| mode_card_rect(side, s)).unwrap_or_else(|| rc(0, 0, 0, 0));
     let mode_rows = mode_row_rects(mode_card, s);
-    let _ = snap;
+    let (btn_copy, btn_activate) = if locked {
+        lock_buttons(lock_card_rect(cw, ch, s), s)
+    } else {
+        (rc(0, 0, 0, 0), rc(0, 0, 0, 0))
+    };
     Layout {
         s,
         cw,
@@ -274,7 +288,33 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
         rename_btn,
         mode_card,
         mode_rows,
+        locked,
+        btn_copy,
+        btn_activate,
     }
+}
+
+/// 授权页卡片与两个按钮的位置（居中于顶栏下方，随窗口尺寸缩放）。
+fn lock_card_rect(cw: i32, ch: i32, s: f32) -> RECT {
+    let header = px(60.0, s);
+    let avail_h = (ch - header).max(1);
+    let card_w = px(640.0, s).min(cw - px(32.0, s)).max(px(300.0, s));
+    let card_h = px(474.0, s).min(avail_h - px(12.0, s)).max(px(300.0, s));
+    let x = (cw - card_w) / 2;
+    let y = header + ((avail_h - card_h) / 2).max(px(4.0, s));
+    rc(x, y, x + card_w, y + card_h)
+}
+
+fn lock_buttons(card: RECT, s: f32) -> (RECT, RECT) {
+    let pad = px(28.0, s);
+    let by = card.top + pad + px(344.0, s);
+    let bh = px(44.0, s);
+    let bx = card.left + pad;
+    let bw1 = px(204.0, s);
+    let bw2 = px(168.0, s);
+    let b1 = rc(bx, by, bx + bw1, by + bh);
+    let b2 = rc(b1.right + px(12.0, s), by, b1.right + px(12.0, s) + bw2, by + bh);
+    (b1, b2)
 }
 
 /// 侧栏「播放模式」卡片与三行选项的位置（与 paint_sidebar 共用）。
@@ -323,6 +363,15 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool {
 }
 
 pub fn hit_test(l: &Layout, snap: &Snapshot, x: i32, y: i32) -> HitId {
+    if l.locked {
+        if inside(&l.btn_copy, x, y) {
+            return HitId::CopyInfo;
+        }
+        if inside(&l.btn_activate, x, y) {
+            return HitId::Activate;
+        }
+        return HitId::None;
+    }
     if inside(&l.rename_btn, x, y) {
         return HitId::Rename;
     }
@@ -794,6 +843,10 @@ unsafe fn paint_scene(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapshot,
         paint_fullscreen_chrome(hdc, rt, ui, snap, l);
     } else {
         paint_header(hdc, rt, ui, snap, l);
+        if l.locked {
+            paint_lock_page(hdc, ui, snap, l);
+            return;
+        }
         if let Some(side) = l.sidebar {
             paint_sidebar(hdc, rt, ui, snap, side, s);
         }
@@ -901,7 +954,11 @@ unsafe fn paint_header(hdc: HDC, _rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
         }
     }
 
-    let (label, bg, fg, dot) = status_style(snap);
+    let (label, bg, fg, dot) = if !snap.license.active {
+        ("未授权", 0xFFECEB, 0xC4161C, 0xFF3B30)
+    } else {
+        status_style(snap)
+    };
     let tp = fs(12.0, s);
     let tw = measure_text(ui, hdc, label, tp, 600);
     let pill_w = tw + px(40.0, s);
@@ -914,6 +971,207 @@ unsafe fn paint_header(hdc: HDC, _rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     fill_ellipse(hdc, dot_x, dot_y, r_dot + px(2.5, s), r_dot + px(2.5, s), lerp_hex(bg, dot, 0.22));
     fill_ellipse(hdc, dot_x, dot_y, r_dot, r_dot, dot);
     draw_text_aligned(ui, hdc, label, rc(pill.left + px(25.0, s), pill.top, pill.right - px(10.0, s), pill.bottom), tp, 600, fg, 0);
+
+    // 顶栏授权徽标：试用剩余天数 / 已授权有效期，紧挨状态胶囊左侧。
+    if snap.license.active {
+        let badge = snap.license.badge_text();
+        let bpx = fs(11.5, s);
+        let bdw = measure_text(ui, hdc, &badge, bpx, 500);
+        let bxr = pill.left - px(14.0, s);
+        let bxl = bxr - bdw;
+        if bxl > bx + bw + px(56.0, s) {
+            let col = if snap.license.state == crate::license::LicenseState::Licensed { GREEN_D } else { SUB };
+            draw_text_aligned(ui, hdc, &badge, rc(bxl, 0, bxr, hh), bpx, 500, col, 2);
+        }
+    }
+}
+
+/// 授权页中央的锁形图标。
+unsafe fn draw_lock_glyph(hdc: HDC, cx: i32, cy: i32, size: i32, fg: u32) {
+    let r = (size * 9 / 24).max(4);
+    let thick = (size / 9).max(2);
+    let ring_top = cy - size * 9 / 24;
+    let ring = rc(cx - r, ring_top, cx + r, ring_top + 2 * r);
+    stroke_round(hdc, ring, r, fg, thick);
+    let bw = size * 16 / 24;
+    let bh = size * 12 / 24;
+    let body_top = cy - size / 24;
+    let body = rc(cx - bw / 2, body_top, cx + bw / 2, body_top + bh);
+    fill_round(hdc, body, (size / 6).max(2), fg);
+    fill_ellipse(hdc, cx, body_top + bh / 2, (size / 20).max(2), (size / 20).max(2), 0xFFFFFF);
+}
+
+/// 授权不可用时的整页提示：清晰展示原因、机器码、申请信息与一键复制/输入授权码入口。
+unsafe fn paint_lock_page(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
+    let s = l.s;
+    let card = lock_card_rect(l.cw, l.ch, s);
+    let rad = px(24.0, s);
+    let pad = px(28.0, s);
+    let inner_w = card.right - card.left - 2 * pad;
+    let x = card.left + pad;
+    draw_soft_shadow(hdc, card, rad);
+    fill_round(hdc, card, rad, CARD);
+    stroke_round(hdc, card, rad, HAIRLINE, 1);
+
+    let icon_cy = card.top + pad + px(22.0, s);
+    let icon_r = px(22.0, s).max(14);
+    fill_ellipse(hdc, l.cw / 2, icon_cy, icon_r, icon_r, 0xFFECEB);
+    draw_lock_glyph(hdc, l.cw / 2, icon_cy, px(26.0, s).max(16), RED);
+
+    let title = snap.license.state.title();
+    draw_text_aligned(
+        ui,
+        hdc,
+        title,
+        rc(x, card.top + pad + px(52.0, s), x + inner_w, card.top + pad + px(84.0, s)),
+        fs(23.0, s),
+        700,
+        TEXT,
+        1,
+    );
+    let sub = snap.license.lock_subtitle();
+    draw_text_wrap(
+        ui,
+        hdc,
+        &sub,
+        rc(x, card.top + pad + px(88.0, s), x + inner_w, card.top + pad + px(124.0, s)),
+        fs(13.0, s),
+        500,
+        SUB,
+        true,
+    );
+
+    draw_text_aligned(
+        ui,
+        hdc,
+        "本机机器码",
+        rc(x, card.top + pad + px(130.0, s), x + inner_w, card.top + pad + px(148.0, s)),
+        fs(11.5, s),
+        600,
+        SUB,
+        1,
+    );
+    let mc_box = rc(x, card.top + pad + px(152.0, s), x + inner_w, card.top + pad + px(206.0, s));
+    fill_round(hdc, mc_box, px(12.0, s), SOFT);
+    stroke_round(hdc, mc_box, px(12.0, s), HAIRLINE, 1);
+    draw_text_aligned(ui, hdc, &snap.license.machine_code, mc_box, fs(22.0, s), 700, TEXT, 1);
+    draw_text_aligned(
+        ui,
+        hdc,
+        "请将机器码与下方申请信息一起发送给我们，用于生成仅本机可用的授权码",
+        rc(x, card.top + pad + px(212.0, s), x + inner_w, card.top + pad + px(230.0, s)),
+        fs(11.0, s),
+        500,
+        MUTED,
+        1,
+    );
+
+    // 信息四宫格：软件版本 / 设备名称 / 当前状态 / 联系邮箱
+    let info_top = card.top + pad + px(238.0, s);
+    let col_gap = px(16.0, s);
+    let col_w = (inner_w - col_gap) / 2;
+    let row_h = px(24.0, s);
+    let cells = [
+        ("软件版本", format!("v{}", crate::util::APP_VERSION), false, 0i32, 0i32),
+        ("设备名称", snap.config.device_name.clone(), false, 1, 0),
+        ("当前状态", snap.license.lock_status_brief(), true, 0, 1),
+        ("联系邮箱", crate::license::SUPPORT_EMAIL.to_string(), false, 1, 1),
+    ];
+    for (label, value, danger, col, row) in cells {
+        let cx0 = x + col * (col_w + col_gap);
+        let cy0 = info_top + row * row_h;
+        draw_text_aligned(
+            ui,
+            hdc,
+            label,
+            rc(cx0, cy0, cx0 + px(58.0, s), cy0 + row_h),
+            fs(11.5, s),
+            500,
+            SUB,
+            0,
+        );
+        let vcol = if danger {
+            RED
+        } else if label == "联系邮箱" {
+            ACCENT
+        } else {
+            TEXT
+        };
+        draw_text_aligned(
+            ui,
+            hdc,
+            &value,
+            rc(cx0 + px(60.0, s), cy0, cx0 + col_w, cy0 + row_h),
+            fs(12.0, s),
+            600,
+            vcol,
+            0,
+        );
+    }
+
+    let inst = format!(
+        "请联系 {}，或发送邮件至 {}，获取本机专属授权码。点击「一键复制申请信息」后直接粘贴发送即可。",
+        crate::license::SUPPORT_PROVIDER,
+        crate::license::SUPPORT_EMAIL
+    );
+    draw_text_wrap(
+        ui,
+        hdc,
+        &inst,
+        rc(x, card.top + pad + px(292.0, s), x + inner_w, card.top + pad + px(336.0, s)),
+        fs(12.0, s),
+        500,
+        TEXT,
+        true,
+    );
+
+    let copied = ui.copied_until.is_some();
+    draw_button(
+        hdc,
+        ui,
+        l.btn_copy,
+        if copied { "已复制申请信息" } else { "一键复制申请信息" },
+        BtnIcon::None,
+        true,
+        ui.hover == HitId::CopyInfo,
+        true,
+        false,
+        s,
+    );
+    draw_button(
+        hdc,
+        ui,
+        l.btn_activate,
+        "输入授权码激活",
+        BtnIcon::None,
+        false,
+        ui.hover == HitId::Activate,
+        true,
+        false,
+        s,
+    );
+    if copied {
+        draw_text_aligned(
+            ui,
+            hdc,
+            "已复制，请粘贴到邮件或聊天窗口发送",
+            rc(l.btn_activate.right + px(12.0, s), l.btn_activate.top, card.right - pad, l.btn_activate.bottom),
+            fs(11.5, s),
+            500,
+            GREEN_D,
+            0,
+        );
+    }
+    draw_text_aligned(
+        ui,
+        hdc,
+        "收到授权码后点击「输入授权码激活」，粘贴授权码即可立即恢复投屏功能。",
+        rc(x, card.top + pad + px(396.0, s), x + inner_w, card.top + pad + px(414.0, s)),
+        fs(11.0, s),
+        500,
+        MUTED,
+        1,
+    );
 }
 
 unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapshot, side: RECT, s: f32) {

@@ -1,4 +1,5 @@
 //! SSDP 发现服务：按网卡加入 239.255.255.250:1900，回应 M-SEARCH 并周期发送 alive / 退出时 byebye。
+use crate::license::LicenseManager;
 use crate::util::{
     http_date, xml_escape, DEVICE_TYPE, SERVER_HEADER, SERVICE_AVT, SERVICE_CMS, SERVICE_RCS, SSDP_ADDR,
 };
@@ -26,12 +27,13 @@ pub struct SsdpService {
 }
 
 impl SsdpService {
-    pub fn start(http_port: u16, uuid: String, advertise_interval_secs: u64) -> Self {
+    pub fn start(http_port: u16, uuid: String, advertise_interval_secs: u64, license: Arc<LicenseManager>) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let boot_id = Arc::new(AtomicU64::new(1));
         let interval = Duration::from_secs(advertise_interval_secs.clamp(10, 600));
         let sd = shutdown.clone();
         let uuid = uuid.clone();
+        let license_w = license.clone();
         let watcher = thread::Builder::new()
             .name("ssdp-watcher".into())
             .spawn(move || {
@@ -62,10 +64,11 @@ impl SsdpService {
                         let r = ready.clone();
                         let u = uuid.clone();
                         let boot = boot_id.clone();
+                        let lic = license_w.clone();
                         let sock = Socket::new(Domain::IPV4, Type::DGRAM, Some(Protocol::UDP));
                         let handle = thread::Builder::new()
                             .name(format!("ssdp-{}", ip))
-                            .spawn(move || ssdp_worker(ip, http_port, u, interval, s, r, sock, boot))
+                            .spawn(move || ssdp_worker(ip, http_port, u, interval, s, r, sock, boot, lic))
                             .ok();
                         slots.insert(ip, Slot { stop, ready, handle });
                     }
@@ -111,6 +114,7 @@ fn ssdp_worker(
     ready: Arc<AtomicBool>,
     sock_res: std::io::Result<Socket>,
     boot_id: Arc<AtomicU64>,
+    license: Arc<LicenseManager>,
 ) {
     let sock = match sock_res {
         Ok(s) => s,
@@ -142,30 +146,46 @@ fn ssdp_worker(
     let boot = boot_id.fetch_add(1, Ordering::SeqCst) as u32;
     crate::log_info!("SSDP 已就绪：{}:1900 -> http://{}:{}/description.xml", ip, ip, http_port);
 
-    // 两轮 alive 提高首次被发现概率。
+    // 仅在授权可用（试用期内或已授权）时对外通告与回应 M-SEARCH；
+    // 到期/失效立即发送 byebye 并保持静默，激活成功后自动恢复通告。
     let entries = advertised_entries(&uuid);
-    for round in 0..2 {
-        for (nt, usn) in &entries {
-            send_alive(&udp, ip, http_port, nt, usn, boot);
-        }
-        if round == 0 {
-            thread::sleep(Duration::from_millis(60));
-        }
-    }
+    let mut was_licensed = false;
     let mut last_alive = Instant::now();
     let mut buf = [0u8; 4096];
     while !stop.load(Ordering::SeqCst) {
+        let lic = license.is_active();
+        if lic && !was_licensed {
+            // 两轮 alive 提高首次被发现概率。
+            for round in 0..2 {
+                for (nt, usn) in &entries {
+                    send_alive(&udp, ip, http_port, nt, usn, boot);
+                }
+                if round == 0 {
+                    thread::sleep(Duration::from_millis(60));
+                }
+            }
+            last_alive = Instant::now();
+            crate::log_info!("SSDP 授权可用，已开始通告：{}", ip);
+        } else if !lic && was_licensed {
+            for (nt, usn) in &entries {
+                send_byebye(&udp, ip, nt, usn, boot);
+            }
+            crate::log_info!("SSDP 授权不可用，已停止通告：{}", ip);
+        }
+        was_licensed = lic;
         match udp.recv_from(&mut buf) {
             Ok((n, src)) => {
-                if let Some(text) = std::str::from_utf8(&buf[..n]).ok() {
-                    handle_msearch(&udp, text, src, ip, http_port, &uuid, boot);
+                if lic {
+                    if let Some(text) = std::str::from_utf8(&buf[..n]).ok() {
+                        handle_msearch(&udp, text, src, ip, http_port, &uuid, boot);
+                    }
                 }
             }
             Err(e)
                 if e.kind() == std::io::ErrorKind::WouldBlock || e.kind() == std::io::ErrorKind::TimedOut => {}
             Err(_) => thread::sleep(Duration::from_millis(40)),
         }
-        if last_alive.elapsed() >= interval {
+        if lic && last_alive.elapsed() >= interval {
             for (nt, usn) in &entries {
                 send_alive(&udp, ip, http_port, nt, usn, boot);
             }

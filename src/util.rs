@@ -3,7 +3,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const APP_NAME: &str = "PC、工控机、服务器端投屏工具-rust编写";
 pub const APP_ID: &str = "YCCastReceiver";
-pub const APP_VERSION: &str = "1.2.0";
+pub const APP_VERSION: &str = "1.3.0";
 /// 手机投屏列表中显示的默认设备名称；用户可在界面或 config.json 中自由修改并保存。
 pub const DEFAULT_DEVICE_NAME: &str = "PC投屏工具";
 /// 设备名称最多允许的字符数（按 Unicode 字符计）。

@@ -5,6 +5,7 @@ use crate::controller::{
     Controller, Phase, Snapshot, WM_APP_ENSURE_RENDER, WM_APP_OPEN_CONFIG, WM_APP_OPEN_LOGS, WM_APP_SHOW, WM_APP_STATE,
     WM_APP_TRAY,
 };
+use crate::license::{LicenseManager, SUPPORT_EMAIL, SUPPORT_PROVIDER};
 use crate::util::{one_line, APP_NAME, DEFAULT_DEVICE_NAME, MAX_DEVICE_NAME_CHARS};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -40,6 +41,8 @@ static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 static HWND_VIDEO: AtomicIsize = AtomicIsize::new(0);
 static HWND_OVERLAY: AtomicIsize = AtomicIsize::new(0);
 static HWND_PAUSE: AtomicIsize = AtomicIsize::new(0);
+/// 授权对话框本次是否激活成功（用于关闭后弹成功气泡）。
+static LICENSE_DIALOG_ACTIVATED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// 全屏时鼠标停止移动多久后自动隐藏底部控制栏（毫秒）。
 const FS_IDLE_HIDE_MS: u64 = 3000;
@@ -58,6 +61,8 @@ pub enum HitId {
     ModeSingle,
     ModeLoop,
     ModeAutoNext,
+    CopyInfo,
+    Activate,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -99,6 +104,12 @@ pub struct Ui {
     pub dpi_scale: f32,
     pub last_render_needed: bool,
     pub last_title: String,
+    /// 上一轮授权是否可用：用于检测运行中到期/失效并自动切到授权页。
+    pub last_license_active: bool,
+    /// 「一键复制」后的反馈显示截止时间。
+    pub copied_until: Option<Instant>,
+    /// 到期过渡提示气泡本轮只弹一次。
+    pub license_balloon_shown: bool,
 }
 
 // 仅主线程访问；Mutex 用于从全局安全取得。
@@ -113,11 +124,20 @@ pub struct Runtime {
     pub first_run: bool,
     pub local_ip: String,
     pub taskbar_created_msg: u32,
+    pub license: Arc<LicenseManager>,
 }
 
 impl Runtime {
-    pub fn new(ctrl: Arc<Controller>, data_dir: PathBuf, show_on_start: bool, first_run: bool, local_ip: String) -> Arc<Self> {
+    pub fn new(
+        ctrl: Arc<Controller>,
+        data_dir: PathBuf,
+        show_on_start: bool,
+        first_run: bool,
+        local_ip: String,
+        license: Arc<LicenseManager>,
+    ) -> Arc<Self> {
         let exe_path = std::env::current_exe().unwrap_or_else(|_| PathBuf::from("YCCastReceiver.exe"));
+        let license_active = license.is_active();
         let dpi = screen_dpi();
         let scale = (dpi as f32 / 96.0).clamp(0.85, 1.6);
         let rect = compute_initial_rect(scale);
@@ -156,6 +176,9 @@ impl Runtime {
                 dpi_scale: scale,
                 last_render_needed: false,
                 last_title: String::new(),
+                last_license_active: license_active,
+                copied_until: None,
+                license_balloon_shown: false,
             }),
             data_dir,
             exe_path,
@@ -163,6 +186,7 @@ impl Runtime {
             first_run,
             local_ip,
             taskbar_created_msg: 0,
+            license,
         })
     }
 }
@@ -266,10 +290,11 @@ where
     {
         let mut ui = rt.ui.lock().unwrap();
         unsafe {
-            if rt.show_on_start {
+            // 授权不可用（试用到期/授权到期/授权失效）时启动即显示授权提示页；正常时按 --show 决定是否显示。
+            if rt.show_on_start || !rt.license.is_active() {
                 show_ui_locked(hwnd, &mut ui, &rt);
             }
-            if rt.first_run {
+            if rt.first_run && rt.license.is_active() {
                 let info = format!("已后台运行。手机投屏列表中选择「{}」", rt.ctrl.device_name());
                 balloon_locked(hwnd, &mut ui, &format!("{} 已就绪", APP_NAME), &info, true);
             }
@@ -543,6 +568,9 @@ unsafe fn remove_tray(hwnd: HWND, ui: &mut Ui) {
 
 pub fn make_tray_tip(s: &Snapshot) -> String {
     let dn = s.config.device_name.as_str();
+    if !s.license.active {
+        return one_line(&format!("{} · {}，点击激活", dn, s.license.badge_text()), 120);
+    }
     let base = match s.phase {
         Phase::Idle => {
             if s.uri.is_empty() {
@@ -579,7 +607,7 @@ fn phase_label(s: &Snapshot) -> &'static str {
 
 fn snapshot_sig(s: &Snapshot, ui: &Ui) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.phase.as_str(),
         s.transport,
         s.detail,
@@ -597,7 +625,13 @@ fn snapshot_sig(s: &Snapshot, ui: &Ui) -> String {
         ui.fs_controls_visible as u8,
         ui.hover as u8,
         ui.drag.is_some() as u8,
-        ui.pause_shown as u8
+        ui.pause_shown as u8,
+        s.license.active as u8,
+        s.license.state.as_str(),
+        s.license.days_left,
+        s.license.reason,
+        s.license.machine_code,
+        ui.copied_until.is_some() as u8
     )
 }
 
@@ -957,7 +991,7 @@ pub unsafe fn update_video_host(hwnd: HWND, ui: &mut Ui, snap: &Snapshot) {
     GetClientRect(hwnd, &mut rc);
     let l = crate::ui_paint::compute_layout(rc.right - rc.left, rc.bottom - rc.top, snap, ui.fullscreen, ui.dpi_scale);
     if !host.is_null() {
-        let show = snap.render_needed && (ui.user_visible || ui.ghost);
+        let show = snap.render_needed && snap.license.active && (ui.user_visible || ui.ghost);
         if show {
             SetWindowPos(
                 host,
@@ -1045,8 +1079,13 @@ unsafe fn show_tray_menu(hwnd: HWND, rt: &Arc<Runtime>) {
         return;
     }
     let s = rt.ctrl.snapshot();
-    append_item(menu, MF_STRING, 100, "打开主界面");
-    append_item(menu, MF_STRING | MF_GRAYED, 101, &format!("状态：{}", phase_label(&s)));
+    let locked = !s.license.active;
+    append_item(menu, MF_STRING, 100, if locked { "打开授权页面" } else { "打开主界面" });
+    if locked {
+        append_item(menu, MF_STRING | MF_GRAYED, 101, &format!("授权：{}", s.license.badge_text()));
+    } else {
+        append_item(menu, MF_STRING | MF_GRAYED, 101, &format!("状态：{}", phase_label(&s)));
+    }
     let can_toggle = matches!(s.phase, Phase::Playing | Phase::Buffering | Phase::Paused);
     let toggle_label = match s.phase {
         Phase::Playing | Phase::Buffering => "暂停投屏",
@@ -1079,6 +1118,8 @@ unsafe fn show_tray_menu(hwnd: HWND, rt: &Arc<Runtime>) {
     append_item(menu, MF_STRING | if s.config.hardware_decode { MF_CHECKED } else { 0 }, 112, "硬件解码加速");
     append_item(menu, MF_SEPARATOR, 0, "");
     append_item(menu, MF_STRING, 113, "修改投屏显示名称…");
+    append_item(menu, MF_STRING, 114, if locked { "输入授权码激活…" } else { "授权信息 / 输入授权码…" });
+    append_item(menu, MF_STRING | MF_GRAYED, 115, &format!("授权：{}", s.license.short_status()));
     append_item(menu, MF_SEPARATOR, 0, "");
     append_item(menu, MF_STRING, 120, "打开配置文件夹");
     append_item(menu, MF_STRING, 121, "查看运行日志");
@@ -1180,6 +1221,9 @@ pub unsafe fn apply_command(hwnd: HWND, rt: &Arc<Runtime>, cmd: u32) {
         }
         113 => {
             open_rename_dialog(hwnd, rt);
+        }
+        114 => {
+            open_license_dialog(hwnd, rt);
         }
         120 => {
             let _ = std::fs::create_dir_all(&rt.data_dir);
@@ -1449,16 +1493,288 @@ unsafe extern "system" fn rename_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, l
     }
 }
 
+// ---------------- 输入授权码激活对话框 ----------------
+
+const LICENSE_CLASS: &str = "YCCastLicenseDlg";
+const ID_LICENSE_EDIT: i32 = 2201;
+const ID_LICENSE_ERR: i32 = 2202;
+const ID_LICENSE_MC: i32 = 2203;
+const ID_LICENSE_OK: usize = 1;
+const ID_LICENSE_CANCEL: usize = 2;
+
+struct LicenseDlgCtx {
+    edit: HWND,
+    err: HWND,
+    font: *mut c_void,
+}
+
+/// 打开「输入授权码激活」模态对话框。成功激活后立即刷新界面与托盘并弹出成功气泡；
+/// 失败时在对话框内显示中文原因，原有授权状态保持不变。可从授权页次按钮或托盘菜单 114 调用。
+pub unsafe fn open_license_dialog(owner: HWND, rt: &Arc<Runtime>) {
+    let sc = rt.ui.lock().map(|u| u.dpi_scale).unwrap_or(1.0).clamp(0.8, 2.0);
+    let px = |v: f32| -> i32 { (v * sc).round() as i32 };
+    let hinst = GetModuleHandleW(std::ptr::null());
+    let cls = wide(LICENSE_CLASS);
+    let bg = CreateSolidBrush(0x00FAF6F4);
+    let wc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(license_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: LoadCursorW(std::ptr::null_mut(), IDC_ARROW),
+        hbrBackground: bg,
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: cls.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    let atom = RegisterClassExW(&wc);
+    if atom == 0 {
+        DeleteObject(bg as HGDIOBJ);
+        if GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+            return;
+        }
+    }
+    let w = px(580.0);
+    let h = px(318.0);
+    LICENSE_DIALOG_ACTIVATED.store(false, Ordering::SeqCst);
+    let mut orc: RECT = std::mem::zeroed();
+    if GetWindowRect(owner, &mut orc) == 0 {
+        return;
+    }
+    let x = orc.left + ((orc.right - orc.left) - w) / 2;
+    let y = orc.top + ((orc.bottom - orc.top) - h) / 2;
+    let title = wide("输入授权码激活");
+    let dlg = CreateWindowExW(
+        WS_EX_DLGMODALFRAME,
+        cls.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE | WS_CLIPCHILDREN,
+        x.max(0),
+        y.max(0),
+        w,
+        h,
+        owner,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if dlg.is_null() {
+        return;
+    }
+    EnableWindow(owner, 0);
+    ShowWindow(dlg, SW_SHOW);
+    SetForegroundWindow(dlg);
+    let edit = GetDlgItem(dlg, ID_LICENSE_EDIT);
+    if !edit.is_null() {
+        SetFocus(edit);
+        SendMessageW(edit, EM_SETSEL, 0, -1);
+    }
+    let mut msg: MSG = std::mem::zeroed();
+    while IsWindow(dlg) != 0 {
+        let r = GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0);
+        if r <= 0 {
+            if r == 0 {
+                PostQuitMessage(msg.wParam as i32);
+            }
+            break;
+        }
+        if IsDialogMessageW(dlg, &msg) == 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    let activated = LICENSE_DIALOG_ACTIVATED.load(Ordering::SeqCst);
+    EnableWindow(owner, 1);
+    SetForegroundWindow(owner);
+    InvalidateRect(owner, std::ptr::null(), 0);
+    tick(owner, rt);
+    if activated {
+        let vr = rt.license.view();
+        let mut ui = rt.ui.lock().unwrap();
+        let info = format!("授权已生效：{}", vr.short_status());
+        balloon_locked(owner, &mut ui, "授权激活成功", &one_line(&info, 180), true);
+    }
+}
+
+unsafe extern "system" fn license_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(rt) = GLOBAL.get() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    match msg {
+        WM_CREATE => {
+            let sc = rt.ui.lock().map(|u| u.dpi_scale).unwrap_or(1.0).clamp(0.8, 2.0);
+            let px = |v: f32| -> i32 { (v * sc).round() as i32 };
+            let hinst = GetModuleHandleW(std::ptr::null());
+            let mut crc: RECT = std::mem::zeroed();
+            GetClientRect(hwnd, &mut crc);
+            let cw = (crc.right - crc.left).max(px(360.0));
+            let ch = (crc.bottom - crc.top).max(px(220.0));
+            let pad = px(22.0);
+            let inner_w = (cw - 2 * pad).max(px(260.0));
+
+            let face = wide("Microsoft YaHei UI");
+            let font = CreateFontW(
+                -px(15.0),
+                0,
+                0,
+                0,
+                FW_NORMAL as i32,
+                0,
+                0,
+                0,
+                DEFAULT_CHARSET as u32,
+                OUT_DEFAULT_PRECIS as u32,
+                CLIP_DEFAULT_PRECIS as u32,
+                CLEARTYPE_QUALITY as u32,
+                (DEFAULT_PITCH as u32) | (FF_DONTCARE as u32),
+                face.as_ptr(),
+            );
+            let st_static = WS_CHILD | WS_VISIBLE;
+            let st_edit = WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ((ES_AUTOHSCROLL | ES_LEFT) as u32);
+            let st_btn = WS_CHILD | WS_VISIBLE | WS_TABSTOP;
+            let mut mk = |class: &str, text: &str, style: u32, x: i32, y: i32, ww: i32, hh: i32, id: i32| -> HWND {
+                let c = wide(class);
+                let t = wide(text);
+                let h = CreateWindowExW(
+                    0,
+                    c.as_ptr(),
+                    t.as_ptr(),
+                    style,
+                    x,
+                    y,
+                    ww,
+                    hh,
+                    hwnd,
+                    id as usize as *mut c_void,
+                    hinst,
+                    std::ptr::null(),
+                );
+                if !h.is_null() {
+                    SendMessageW(h, WM_SETFONT, font as WPARAM, 1);
+                }
+                h
+            };
+            mk("STATIC", "请粘贴服务提供方发送的授权码（以 ACPA1 开头）：", st_static, pad, px(14.0), inner_w, px(22.0), 0);
+            let edit = mk("EDIT", "", st_edit, pad, px(40.0), inner_w, px(32.0), ID_LICENSE_EDIT);
+            let mc = rt.license.machine_code().to_string();
+            let mc_line = format!("本机机器码：{}", mc);
+            mk("STATIC", &mc_line, st_static, pad, px(84.0), inner_w, px(22.0), ID_LICENSE_MC);
+            let note = format!(
+                "授权码由 {} 通过邮箱 {} 发送；如尚未申请，请先在授权页点击「一键复制申请信息」发送邮件。",
+                SUPPORT_PROVIDER, SUPPORT_EMAIL
+            );
+            mk("STATIC", &note, st_static, pad, px(108.0), inner_w, px(40.0), 0);
+            let err = mk("STATIC", "", st_static, pad, px(152.0), inner_w, px(22.0), ID_LICENSE_ERR);
+            let by = ch - px(48.0);
+            let bw = px(104.0);
+            let bh = px(32.0);
+            let ok_x = cw - pad - bw;
+            let cancel_x = ok_x - px(10.0) - bw;
+            mk("BUTTON", "取消", st_btn | (BS_PUSHBUTTON as u32), cancel_x, by, bw, bh, ID_LICENSE_CANCEL as i32);
+            mk(
+                "BUTTON",
+                "激活",
+                st_btn | (BS_DEFPUSHBUTTON as u32),
+                ok_x,
+                by,
+                bw,
+                bh,
+                ID_LICENSE_OK as i32,
+            );
+            let ctx = Box::new(LicenseDlgCtx { edit, err, font });
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, Box::into_raw(ctx) as isize);
+            0
+        }
+        WM_COMMAND => {
+            let id = (wparam & 0xFFFF) as usize;
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LicenseDlgCtx;
+            match id {
+                ID_LICENSE_OK => {
+                    if !ptr.is_null() {
+                        let c = &mut *ptr;
+                        let text = get_ctl_text(c.edit);
+                        match rt.license.activate(&text) {
+                            Ok(view) => {
+                                LICENSE_DIALOG_ACTIVATED.store(true, Ordering::SeqCst);
+                                crate::log_info!("对话框激活授权成功：{}", view.short_status());
+                                rt.ctrl.notify_ui();
+                                DestroyWindow(hwnd);
+                            }
+                            Err(e) => {
+                                let msg = if e.trim().is_empty() {
+                                    "激活失败：授权码无效".to_string()
+                                } else {
+                                    format!("激活失败：{}", e)
+                                };
+                                set_ctl_text(c.err, &msg);
+                                SetFocus(c.edit);
+                                SendMessageW(c.edit, EM_SETSEL, 0, -1);
+                            }
+                        }
+                    }
+                    0
+                }
+                ID_LICENSE_CANCEL => {
+                    DestroyWindow(hwnd);
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+        WM_CLOSE => {
+            DestroyWindow(hwnd);
+            0
+        }
+        WM_NCDESTROY => {
+            let ptr = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *mut LicenseDlgCtx;
+            if !ptr.is_null() {
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+                let ctx = Box::from_raw(ptr);
+                DeleteObject(ctx.font as HGDIOBJ);
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
 // ---------------- 定时刷新与输入事件 ----------------
 
 pub unsafe fn tick(hwnd: HWND, rt: &Arc<Runtime>) {
     let ctrl = &rt.ctrl;
     let snap = ctrl.snapshot();
     let mut ui = rt.ui.lock().unwrap();
+    let locked = !snap.license.active;
+    // 运行中授权到期/失效：立即退出全屏、强制显示授权页并提示一次。
+    if ui.last_license_active && locked {
+        crate::log_warn!("授权状态变为不可用（{}），切换至授权页", snap.license.short_status());
+        if ui.fullscreen {
+            leave_fullscreen_state_locked(hwnd, &mut ui);
+        }
+        show_ui_locked(hwnd, &mut ui, rt);
+        if !ui.license_balloon_shown {
+            ui.license_balloon_shown = true;
+            let info = format!("{}，点击托盘图标或主界面完成激活", snap.license.short_status());
+            balloon_locked(hwnd, &mut ui, "投屏软件授权已到期", &one_line(&info, 180), false);
+        }
+    }
+    if !locked {
+        ui.license_balloon_shown = false;
+    }
+    ui.last_license_active = !locked;
+    if let Some(t) = ui.copied_until {
+        if Instant::now() >= t {
+            ui.copied_until = None;
+            ui.last_sig.clear();
+        }
+    }
     let was_render = ui.last_render_needed;
     ui.last_render_needed = snap.render_needed;
     // 收到播放任务并开始播放（进入渲染阶段）时自动进入真全屏；用户手动退出后本次播放不再自动进入。
-    if !snap.render_needed {
+    if !snap.render_needed || locked {
         ui.fs_auto_done = false;
     } else if !ui.fs_auto_done {
         ui.fs_auto_done = true;
@@ -1477,7 +1793,7 @@ pub unsafe fn tick(hwnd: HWND, rt: &Arc<Runtime>) {
             exit_fullscreen_locked(hwnd, &mut ui);
         }
     }
-    if auto_ended && !ui.fullscreen {
+    if auto_ended && !ui.fullscreen && !locked {
         if ui.user_visible || ui.ghost || ui.video_shown || ui.overlay_shown || IsWindowVisible(hwnd) != 0 {
             collapse_to_tray_locked(hwnd, &mut ui);
         }
@@ -1630,6 +1946,22 @@ unsafe fn handle_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
             open_rename_dialog(hwnd, rt);
             return;
         }
+        HitId::CopyInfo => {
+            let text = snap.license.request_text(&snap.config.device_name);
+            let ok = crate::license::set_clipboard_text(&text);
+            ui.copied_until = if ok { Some(Instant::now() + Duration::from_millis(2500)) } else { None };
+            crate::log_info!("一键复制授权申请信息：{}", if ok { "成功" } else { "失败" });
+            if !ok {
+                crate::log_warn!("写入剪贴板失败");
+            }
+            ui.last_sig.clear();
+            InvalidateRect(hwnd, std::ptr::null(), 0);
+        }
+        HitId::Activate => {
+            drop(ui);
+            open_license_dialog(hwnd, rt);
+            return;
+        }
         HitId::ModeSingle | HitId::ModeLoop | HitId::ModeAutoNext => {
             let mode = match hit {
                 HitId::ModeSingle => PlaybackMode::Single,
@@ -1737,6 +2069,9 @@ unsafe fn space_toggle_playback(rt: &Arc<Runtime>, lparam: LPARAM) {
 
 unsafe fn on_keydown(hwnd: HWND, rt: &Arc<Runtime>, vk: usize, lparam: LPARAM) {
     let key = vk as u16;
+    if !rt.license.is_active() && (key == VK_F11 || key == VK_SPACE) {
+        return;
+    }
     if key == VK_F11 {
         let mut ui = rt.ui.lock().unwrap();
         toggle_fullscreen_locked(hwnd, &mut ui);
