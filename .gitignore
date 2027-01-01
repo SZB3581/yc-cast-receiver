@@ -17,3 +17,6 @@ Thumbs.db
 # Python 缓存
 __pycache__/
 *.pyc
+
+# 工作区本地记忆
+/.workbuddy/

@@ -1,4 +1,5 @@
 //! 主窗口自绘：布局计算、GDI 双缓冲绘制与命中测试。
+use crate::config::PlaybackMode;
 use crate::controller::{Phase, Snapshot};
 use crate::util::{format_clock, one_line, truncate_chars, APP_NAME};
 use crate::win_ui::{main_hwnd, HitId, Runtime, Ui};
@@ -14,25 +15,34 @@ const fn c(hex: u32) -> COLORREF {
     r | (g << 8) | (b << 16)
 }
 
-const BG: u32 = 0xF4F6FA;
+// Apple 风格中性色板：浅色底 #F5F5F7、纯白卡片、#1D1D1F 主文字、#6E6E73 次级文字、#D2D2D7 分隔线、#0071E3 强调蓝。
+const BG_TOP: u32 = 0xFCFCFD;
+const BG: u32 = 0xF5F5F7;
 const CARD: u32 = 0xFFFFFF;
-const BORDER: u32 = 0xE3E8F0;
-const TEXT: u32 = 0x0F172A;
-const SUB: u32 = 0x64748B;
-const MUTED: u32 = 0x94A3B8;
-const ACCENT: u32 = 0x2563EB;
-const ACCENT_D: u32 = 0x1D4ED8;
-const ACCENT_L: u32 = 0xDBEAFE;
-const SOFT: u32 = 0xEEF2F7;
-const SOFT_HOVER: u32 = 0xE2E8F0;
-const STAGE: u32 = 0x0B1220;
-const STAGE_2: u32 = 0x0F1B2E;
-const TRACK_LIGHT: u32 = 0xDDE4EE;
-const TRACK_DARK: u32 = 0x334155;
-const GREEN: u32 = 0x16A34A;
-const GREEN_D: u32 = 0x15803D;
-const AMBER: u32 = 0xD97706;
-const RED: u32 = 0xDC2626;
+const HEAD_TOP: u32 = 0xFFFFFF;
+const HEAD_BOTTOM: u32 = 0xFBFBFD;
+const BORDER: u32 = 0xD2D2D7;
+const HAIRLINE: u32 = 0xE5E5EA;
+const TEXT: u32 = 0x1D1D1F;
+const SUB: u32 = 0x6E6E73;
+const MUTED: u32 = 0x86868B;
+const ACCENT: u32 = 0x0071E3;
+const ACCENT_D: u32 = 0x0062C4;
+const ACCENT_HOVER: u32 = 0x0A7DF0;
+const ACCENT_L: u32 = 0xEAF3FF;
+const SOFT: u32 = 0xF2F2F7;
+const SOFT_HOVER: u32 = 0xE6E6EC;
+const STAGE: u32 = 0x000000;
+const STAGE_2: u32 = 0x1D1D1F;
+const HERO_TOP: u32 = 0x1C1C1E;
+const HERO_BOTTOM: u32 = 0x000000;
+const TRACK_LIGHT: u32 = 0xD2D2D7;
+const TRACK_DARK: u32 = 0x48484A;
+const GREEN: u32 = 0x34C759;
+const GREEN_D: u32 = 0x1D7A3C;
+const AMBER: u32 = 0xB25000;
+const RED: u32 = 0xD70015;
+const RED_BRIGHT: u32 = 0xFF453A;
 
 #[derive(Clone, Copy)]
 pub struct Layout {
@@ -59,6 +69,9 @@ pub struct Layout {
     pub btn_retry: RECT,
     /// 侧栏卡片「修改名称」按钮（无侧栏或全屏时为零矩形）。
     pub rename_btn: RECT,
+    /// 侧栏「播放模式」卡片与三行选项（无侧栏或全屏时为零矩形）。
+    pub mode_card: RECT,
+    pub mode_rows: [RECT; 3],
 }
 
 fn rc(l: i32, t: i32, r: i32, b: i32) -> RECT {
@@ -92,6 +105,10 @@ impl Layout {
         shift_rect(&mut self.btn_full, dx, dy);
         shift_rect(&mut self.btn_retry, dx, dy);
         shift_rect(&mut self.rename_btn, dx, dy);
+        shift_rect(&mut self.mode_card, dx, dy);
+        for r in &mut self.mode_rows {
+            shift_rect(r, dx, dy);
+        }
         if let Some(s) = &mut self.sidebar {
             shift_rect(s, dx, dy);
         }
@@ -100,7 +117,7 @@ impl Layout {
 }
 
 #[inline]
-fn px(v: f32, s: f32) -> i32 {
+pub fn px(v: f32, s: f32) -> i32 {
     (v * s).round() as i32
 }
 
@@ -168,6 +185,8 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
             btn_full,
             btn_retry,
             rename_btn: rc(0, 0, 0, 0),
+            mode_card: rc(0, 0, 0, 0),
+            mode_rows: [rc(0, 0, 0, 0); 3],
         };
     }
 
@@ -227,6 +246,8 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
         Some(side) => rename_btn_rect(side, s),
         None => rc(0, 0, 0, 0),
     };
+    let mode_card = sidebar.map(|side| mode_card_rect(side, s)).unwrap_or_else(|| rc(0, 0, 0, 0));
+    let mode_rows = mode_row_rects(mode_card, s);
     let _ = snap;
     Layout {
         s,
@@ -251,7 +272,29 @@ pub fn compute_layout(cw: i32, ch: i32, snap: &Snapshot, fullscreen: bool, base:
         btn_full,
         btn_retry,
         rename_btn,
+        mode_card,
+        mode_rows,
     }
+}
+
+/// 侧栏「播放模式」卡片与三行选项的位置（与 paint_sidebar 共用）。
+fn mode_card_rect(side: RECT, s: f32) -> RECT {
+    let top = side.top + px(186.0, s) + px(12.0, s);
+    rc(side.left, top, side.right, top + px(158.0, s))
+}
+
+fn mode_row_rects(card: RECT, s: f32) -> [RECT; 3] {
+    let pad = px(12.0, s);
+    let row_h = px(34.0, s);
+    let gap = px(3.0, s);
+    let top = card.top + px(38.0, s);
+    let left = card.left + pad;
+    let right = card.right - pad;
+    [
+        rc(left, top, right, top + row_h),
+        rc(left, top + row_h + gap, right, top + 2 * row_h + gap),
+        rc(left, top + 2 * (row_h + gap), right, top + 3 * row_h + 2 * gap),
+    ]
 }
 
 /// 侧栏「设备信息」卡片里「修改名称」按钮的位置（与 paint_sidebar 共用）。
@@ -282,6 +325,15 @@ fn inside(r: &RECT, x: i32, y: i32) -> bool {
 pub fn hit_test(l: &Layout, snap: &Snapshot, x: i32, y: i32) -> HitId {
     if inside(&l.rename_btn, x, y) {
         return HitId::Rename;
+    }
+    for (i, row) in l.mode_rows.iter().enumerate() {
+        if inside(row, x, y) {
+            return match i {
+                0 => HitId::ModeSingle,
+                1 => HitId::ModeLoop,
+                _ => HitId::ModeAutoNext,
+            };
+        }
     }
     if inside(&l.btn_play, x, y) && play_clickable(snap) {
         return HitId::Play;
@@ -393,6 +445,51 @@ unsafe fn fill_round(hdc: HDC, r: RECT, radius: i32, color: u32) {
     DeleteObject(b as HGDIOBJ);
 }
 
+fn lerp_hex(a: u32, b: u32, t: f32) -> u32 {
+    let t = t.clamp(0.0, 1.0);
+    let ch = |sh: u32| -> u32 {
+        let ca = ((a >> sh) & 0xFF) as f32;
+        let cb = ((b >> sh) & 0xFF) as f32;
+        (ca + (cb - ca) * t).round().clamp(0.0, 255.0) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
+/// 垂直渐变填充矩形：从 top 色平滑过渡到 bottom 色。
+unsafe fn fill_vgrad(hdc: HDC, r: RECT, top: u32, bottom: u32) {
+    let h = (r.bottom - r.top).max(1);
+    for y in r.top..r.bottom {
+        let t = (y - r.top) as f32 / h as f32;
+        fill_rect(hdc, rc(r.left, y, r.right, y + 1), lerp_hex(top, bottom, t));
+    }
+}
+
+/// 圆角垂直渐变：按圆角区域裁剪后逐行绘制，呈现柔和的光泽层次。
+unsafe fn fill_round_grad(hdc: HDC, r: RECT, radius: i32, top: u32, bottom: u32) {
+    if r.right <= r.left || r.bottom <= r.top {
+        return;
+    }
+    let d = (radius * 2).max(2);
+    let rgn = CreateRoundRectRgn(r.left, r.top, r.right + 1, r.bottom + 1, d, d);
+    if !rgn.is_null() {
+        SelectClipRgn(hdc, rgn);
+    }
+    fill_vgrad(hdc, r, top, bottom);
+    if !rgn.is_null() {
+        SelectClipRgn(hdc, std::ptr::null_mut());
+        DeleteObject(rgn as HGDIOBJ);
+    }
+}
+
+/// 柔和投影：在浅色背景上以几层由浅入深的圆角矩形模拟卡片的下投影。
+unsafe fn draw_soft_shadow(hdc: HDC, r: RECT, radius: i32) {
+    let layers: [(i32, i32, u32); 4] = [(8, 3, 0xF0F0F4), (6, 2, 0xECECF1), (4, 1, 0xE8E8EE), (2, 0, 0xE3E3EA)];
+    for (dy, grow, col) in layers {
+        let rr = rc(r.left - grow, r.top + dy - grow / 2, r.right + grow, r.bottom + dy + grow);
+        fill_round(hdc, rr, radius + grow, col);
+    }
+}
+
 unsafe fn stroke_round(hdc: HDC, r: RECT, radius: i32, color: u32, width: i32) {
     let pen = CreatePen(PS_SOLID, width.max(1), c(color));
     let old_p = SelectObject(hdc, pen as HGDIOBJ);
@@ -479,27 +576,46 @@ unsafe fn draw_button(
     s: f32,
 ) {
     let radius = ((r.bottom - r.top) / 2).max(4);
-    let (bg, fg) = if !enabled {
+    if !enabled {
+        // 禁用态：低对比度胶囊按钮，浅色/深色两套。
         if dark {
-            (0x1E293B, 0x64748B)
+            fill_round(hdc, r, radius, 0x1F1F21);
+            if !primary {
+                stroke_round(hdc, r, radius, 0x2C2C2E, 1);
+            }
         } else if primary {
-            (0xE2E8F0, 0x94A3B8)
+            fill_round(hdc, r, radius, 0xE9E9ED);
         } else {
-            (SOFT, 0xA8B4C4)
+            fill_round(hdc, r, radius, 0xECECF0);
         }
-    } else if primary {
-        (if hovered { ACCENT_D } else { ACCENT }, 0xFFFFFF)
-    } else if dark {
-        (if hovered { 0x334155 } else { 0x1E293B }, 0xE2E8F0)
-    } else {
-        (if hovered { SOFT_HOVER } else { SOFT }, 0x334155)
-    };
-    fill_round(hdc, r, radius, bg);
-    if !primary && enabled && !dark {
-        stroke_round(hdc, r, radius, BORDER, 1);
+        draw_button_content(hdc, ui, r, label, icon, if dark { 0x6E6E73 } else { 0xAEAEB2 }, s);
+        return;
     }
+    match (primary, dark) {
+        (true, _) => {
+            // 主按钮：苹果蓝渐变胶囊，悬停提亮，按压加深。
+            let (top, bot) = if hovered { (0x2E9BFF, 0x0A7DF0) } else { (0x1A8CFF, 0x0071E3) };
+            fill_round_grad(hdc, r, radius, top, bot);
+            let fg = 0xFFFFFF;
+            draw_button_content(hdc, ui, r, label, icon, fg, s);
+        }
+        (false, true) => {
+            // 全屏控制栏上的玻璃胶囊按钮。
+            fill_round(hdc, r, radius, if hovered { 0x48484A } else { 0x2C2C2E });
+            stroke_round(hdc, r, radius, 0x5A5A5E, 1);
+            draw_button_content(hdc, ui, r, label, icon, 0xF5F5F7, s);
+        }
+        (false, false) => {
+            // 次级按钮：浅灰胶囊，悬停加深。
+            fill_round(hdc, r, radius, if hovered { 0xDCDCE1 } else { 0xE8E8ED });
+            draw_button_content(hdc, ui, r, label, icon, TEXT, s);
+        }
+    }
+}
+
+unsafe fn draw_button_content(hdc: HDC, ui: &mut Ui, r: RECT, label: &str, icon: BtnIcon, fg: u32, s: f32) {
     let text_px = fs(13.0, s);
-    let weight = 700;
+    let weight = 600;
     let tw = measure_text(ui, hdc, label, text_px, weight);
     let icon_sz = fs(11.0, s);
     let gap = if icon == BtnIcon::None { 0 } else { px(7.0, s) };
@@ -587,10 +703,10 @@ unsafe fn draw_cast_icon(hdc: HDC, ui: &mut Ui, cx: i32, cy: i32, size: i32, col
     let arc_w = ((size as f32) * 0.07).round().max(2.0) as i32;
     for (k, rr) in [0.20f32, 0.38, 0.56].iter().enumerate() {
         let r = ((size as f32) * rr) as i32;
-        let col = [0x60A5FAu32, 0x93C5FD, 0xBFDBFE][k];
+        let col = [0x0A84FFu32, 0x64D2FF, 0xBFE3FF][k];
         draw_arc_quad(hdc, ox, oy, r, col, arc_w);
     }
-    fill_ellipse(hdc, ox, oy, ((size as f32) * 0.07) as i32, ((size as f32) * 0.07) as i32, 0x60A5FA);
+    fill_ellipse(hdc, ox, oy, ((size as f32) * 0.07) as i32, ((size as f32) * 0.07) as i32, 0x0A84FF);
     let _ = ui;
 }
 
@@ -601,7 +717,7 @@ unsafe fn draw_warning_icon(hdc: HDC, ui: &mut Ui, cx: i32, cy: i32, size: i32) 
         POINT { x: cx - half, y: cy + half * 8 / 10 },
         POINT { x: cx + half, y: cy + half * 8 / 10 },
     ];
-    draw_polygon_fill(hdc, &pts, 0xF59E0B);
+    draw_polygon_fill(hdc, &pts, 0xFF9F0A);
     let fs_px = ((size as f32) * 0.58) as i32;
     draw_text_aligned(
         ui,
@@ -616,7 +732,7 @@ unsafe fn draw_warning_icon(hdc: HDC, ui: &mut Ui, cx: i32, cy: i32, size: i32) 
 }
 
 unsafe fn draw_check_icon(hdc: HDC, cx: i32, cy: i32, r: i32) {
-    fill_ellipse(hdc, cx, cy, r, r, 0x16A34A);
+    fill_ellipse(hdc, cx, cy, r, r, 0x34C759);
     let pts = [
         POINT { x: cx - r * 42 / 100, y: cy + r * 2 / 100 },
         POINT { x: cx - r * 10 / 100, y: cy + r * 34 / 100 },
@@ -668,7 +784,12 @@ pub unsafe fn paint_main(hwnd: HWND) {
 unsafe fn paint_scene(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
     let s = l.s;
     let full = l.fullscreen;
-    fill_rect(hdc, rc(0, 0, l.cw, l.ch), if full { STAGE } else { BG });
+    if full {
+        fill_rect(hdc, rc(0, 0, l.cw, l.ch), STAGE);
+    } else {
+        // 页面底色：接近纯白的柔和纵向渐变，衬托纯白卡片与留白。
+        fill_vgrad(hdc, rc(0, 0, l.cw, l.ch), BG_TOP, BG);
+    }
     if full {
         paint_fullscreen_chrome(hdc, rt, ui, snap, l);
     } else {
@@ -724,8 +845,9 @@ pub unsafe fn paint_overlay(hwnd: HWND) {
     let mem = CreateCompatibleDC(hdc);
     let bmp = CreateCompatibleBitmap(hdc, ow, oh);
     let old_bmp = SelectObject(mem, bmp as HGDIOBJ);
-    fill_rect(mem, l.bar, STAGE);
-    fill_rect(mem, rc(l.bar.left, l.bar.top, l.bar.right, l.bar.top + 1), 0x1E293B);
+    // 全屏控制栏：深色玻璃质感渐变，顶部细高光分隔线。
+    fill_vgrad(mem, l.bar, 0x0A0A0C, 0x000000);
+    fill_rect(mem, rc(l.bar.left, l.bar.top, l.bar.right, l.bar.top + 1), 0x2C2C2E);
     paint_controls(mem, &mut ui, &snap, &l);
     let _ = BitBlt(hdc, 0, 0, ow, oh, mem, 0, 0, SRCCOPY);
     SelectObject(mem, old_bmp);
@@ -738,26 +860,27 @@ unsafe fn status_style(snap: &Snapshot) -> (&'static str, u32, u32, u32) {
     match snap.phase {
         Phase::Idle => {
             if snap.uri.is_empty() {
-                ("等待连接", 0xECFDF5, 0x047857, 0x10B981)
+                ("等待连接", 0xE8F8EE, 0x1D7A3C, 0x34C759)
             } else {
-                ("已停止", 0xF1F5F9, 0x475569, 0x94A3B8)
+                ("已停止", 0xF2F2F7, 0x6E6E73, 0x8E8E93)
             }
         }
-        Phase::Connecting => ("正在连接", 0xFFF7ED, 0xB45309, 0xF59E0B),
-        Phase::Playing => ("正在投屏", 0xECFDF5, 0x047857, 0x10B981),
-        Phase::Buffering => ("缓冲中", 0xFFF7ED, 0xB45309, 0xF59E0B),
-        Phase::Paused => ("已暂停", 0xEFF6FF, 0x1D4ED8, 0x3B82F6),
-        Phase::Reconnecting => ("重连中", 0xFFF7ED, 0xB45309, 0xF59E0B),
-        Phase::Error => ("播放失败", 0xFEF2F2, 0xB91C1C, 0xEF4444),
-        Phase::Ended => ("播放结束", 0xF1F5F9, 0x475569, 0x94A3B8),
+        Phase::Connecting => ("正在连接", 0xFFF4E5, 0xB25000, 0xFF9F0A),
+        Phase::Playing => ("正在投屏", 0xE8F8EE, 0x1D7A3C, 0x34C759),
+        Phase::Buffering => ("缓冲中", 0xFFF4E5, 0xB25000, 0xFF9F0A),
+        Phase::Paused => ("已暂停", 0xEAF3FF, 0x0062C4, 0x0071E3),
+        Phase::Reconnecting => ("重连中", 0xFFF4E5, 0xB25000, 0xFF9F0A),
+        Phase::Error => ("播放失败", 0xFFECEB, 0xC4161C, 0xFF3B30),
+        Phase::Ended => ("播放结束", 0xF2F2F7, 0x6E6E73, 0x8E8E93),
     }
 }
 
 unsafe fn paint_header(hdc: HDC, _rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
     let s = l.s;
     let hh = px(60.0, s);
-    fill_rect(hdc, rc(0, 0, l.cw, hh), CARD);
-    fill_rect(hdc, rc(0, hh - 1, l.cw, hh), BORDER);
+    // 顶部导航栏：纯净白向下渐隐 + 1px 发丝线分隔。
+    fill_vgrad(hdc, rc(0, 0, l.cw, hh), HEAD_TOP, HEAD_BOTTOM);
+    fill_rect(hdc, rc(0, hh - 1, l.cw, hh), HAIRLINE);
     let m = px(20.0, s);
     let icon_sz = px(32.0, s);
     if ui.app_icon != 0 {
@@ -765,61 +888,66 @@ unsafe fn paint_header(hdc: HDC, _rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     }
     let bx = m + px(42.0, s);
     let brand = APP_NAME;
-    let brand_px = fs(16.5, s);
-    let bw = measure_text(ui, hdc, brand, brand_px, 800);
+    let brand_px = fs(17.0, s);
+    let bw = measure_text(ui, hdc, brand, brand_px, 700);
     let status_area = px(150.0, s);
     let brand_right = (bx + bw).min(l.cw - m - status_area);
-    draw_text_aligned(ui, hdc, brand, rc(bx, 0, brand_right, hh), brand_px, 800, TEXT, 0);
+    draw_text_aligned(ui, hdc, brand, rc(bx, 0, brand_right, hh), brand_px, 700, TEXT, 0);
     if brand_right >= bx + bw {
         let sx = bx + bw + px(12.0, s);
         let sub_right = l.cw - m - status_area;
         if sub_right - sx > px(60.0, s) {
-            draw_text_aligned(ui, hdc, "DLNA 投屏接收端", rc(sx, 0, sub_right, hh), fs(11.5, s), 500, SUB, 0);
+            draw_text_aligned(ui, hdc, "DLNA 投屏接收端", rc(sx, 0, sub_right, hh), fs(12.0, s), 500, SUB, 0);
         }
     }
 
     let (label, bg, fg, dot) = status_style(snap);
-    let tp = fs(12.5, s);
-    let tw = measure_text(ui, hdc, label, tp, 700);
-    let pill_w = tw + px(38.0, s);
+    let tp = fs(12.0, s);
+    let tw = measure_text(ui, hdc, label, tp, 600);
+    let pill_w = tw + px(40.0, s);
     let pill_h = px(30.0, s);
     let pill = rc(l.cw - m - pill_w, (hh - pill_h) / 2, l.cw - m, (hh - pill_h) / 2 + pill_h);
     fill_round(hdc, pill, pill_h / 2, bg);
-    fill_ellipse(hdc, pill.left + px(15.0, s), pill.top + pill_h / 2, px(4.0, s).max(3), px(4.0, s).max(3), dot);
-    draw_text_aligned(ui, hdc, label, rc(pill.left + px(24.0, s), pill.top, pill.right - px(10.0, s), pill.bottom), tp, 700, fg, 0);
+    let r_dot = px(4.0, s).max(3);
+    let dot_x = pill.left + px(15.0, s);
+    let dot_y = pill.top + pill_h / 2;
+    fill_ellipse(hdc, dot_x, dot_y, r_dot + px(2.5, s), r_dot + px(2.5, s), lerp_hex(bg, dot, 0.22));
+    fill_ellipse(hdc, dot_x, dot_y, r_dot, r_dot, dot);
+    draw_text_aligned(ui, hdc, label, rc(pill.left + px(25.0, s), pill.top, pill.right - px(10.0, s), pill.bottom), tp, 600, fg, 0);
 }
 
 unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapshot, side: RECT, s: f32) {
     let pad = px(16.0, s);
-    let card_r = px(12.0, s);
+    let card_r = px(18.0, s);
     let x = side.left + pad;
     let w = side.right - side.left - 2 * pad;
 
     // 卡片 1：设备信息
     let card1_h = px(186.0, s);
     let card1 = rc(side.left, side.top, side.right, side.top + card1_h);
+    draw_soft_shadow(hdc, card1, card_r);
     fill_round(hdc, card1, card_r, CARD);
-    stroke_round(hdc, card1, card_r, BORDER, 1);
+    stroke_round(hdc, card1, card_r, HAIRLINE, 1);
     draw_text_aligned(ui, hdc, "本机设备名称", rc(x, card1.top + px(13.0, s), x + w, card1.top + px(32.0, s)), fs(12.0, s), 500, SUB, 0);
     let rename_btn = rename_btn_rect(side, s);
     let name_right = rename_btn.left - px(8.0, s);
-    draw_text_aligned(ui, hdc, &snap.config.device_name, rc(x, card1.top + px(33.0, s), name_right, card1.top + px(64.0, s)), fs(22.0, s), 800, TEXT, 0);
+    draw_text_aligned(ui, hdc, &snap.config.device_name, rc(x, card1.top + px(32.0, s), name_right, card1.top + px(66.0, s)), fs(23.0, s), 700, TEXT, 0);
     let rename_hover = ui.hover == HitId::Rename;
     let rr = (rename_btn.bottom - rename_btn.top) / 2;
     fill_round(hdc, rename_btn, rr, if rename_hover { ACCENT_L } else { SOFT });
-    stroke_round(hdc, rename_btn, rr, if rename_hover { ACCENT } else { BORDER }, 1);
+    stroke_round(hdc, rename_btn, rr, if rename_hover { ACCENT } else { HAIRLINE }, 1);
     draw_text_aligned(
         ui,
         hdc,
         "修改名称",
         rename_btn,
         fs(11.5, s),
-        700,
+        600,
         if rename_hover { ACCENT_D } else { ACCENT },
         1,
     );
     draw_text_aligned(ui, hdc, "手机投屏列表中显示这个名字，可随时修改", rc(x, card1.top + px(68.0, s), x + w, card1.top + px(88.0, s)), fs(11.5, s), 500, SUB, 0);
-    fill_rect(hdc, rc(x, card1.top + px(94.0, s), x + w, card1.top + px(95.0, s)), BORDER);
+    fill_rect(hdc, rc(x, card1.top + px(94.0, s), x + w, card1.top + px(95.0, s)), HAIRLINE);
     let row_px = fs(12.5, s);
     let row_h = px(23.0, s);
     let mut ry = card1.top + px(101.0, s);
@@ -838,14 +966,63 @@ unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     draw_text_aligned(ui, hdc, "断线自动重连", rc(x, ry, x + w, ry + row_h), row_px, 500, SUB, 0);
     draw_text_aligned(ui, hdc, cc, rc(x + w * 35 / 100, ry, x + w, ry + row_h), row_px, 600, if snap.config.reconnect_enabled { ACCENT } else { MUTED }, 2);
 
-    // 卡片 2：投屏步骤
-    let card2 = rc(side.left, card1.bottom + px(12.0, s), side.right, side.bottom);
+    // 卡片 2：播放模式（三种模式单选，点击即刻生效并持久化）
+    let mode_card = mode_card_rect(side, s);
+    if mode_card.bottom <= side.bottom {
+        draw_soft_shadow(hdc, mode_card, card_r);
+        fill_round(hdc, mode_card, card_r, CARD);
+        stroke_round(hdc, mode_card, card_r, HAIRLINE, 1);
+        draw_text_aligned(
+            ui,
+            hdc,
+            "播放模式",
+            rc(x, mode_card.top + px(10.0, s), x + w, mode_card.top + px(32.0, s)),
+            fs(15.0, s),
+            700,
+            TEXT,
+            0,
+        );
+        let rows = mode_row_rects(mode_card, s);
+        let modes = [PlaybackMode::Single, PlaybackMode::Loop, PlaybackMode::AutoNext];
+        let hits = [HitId::ModeSingle, HitId::ModeLoop, HitId::ModeAutoNext];
+        for (i, row) in rows.iter().enumerate() {
+            let selected = snap.config.playback_mode == modes[i];
+            let hovered = ui.hover == hits[i];
+            if selected {
+                fill_round(hdc, *row, px(10.0, s), ACCENT_L);
+            } else if hovered {
+                fill_round(hdc, *row, px(10.0, s), SOFT);
+            }
+            let rr = px(7.0, s).max(4);
+            let rcy = (row.top + row.bottom) / 2;
+            let rcx = row.left + px(16.0, s);
+            fill_ellipse(hdc, rcx, rcy, rr, rr, if selected { ACCENT } else { CARD });
+            stroke_ellipse(hdc, rcx, rcy, rr, rr, if selected { ACCENT } else { 0xC7C7CC }, if selected { 2 } else { 1 });
+            if selected {
+                fill_ellipse(hdc, rcx, rcy, rr * 52 / 100, rr * 52 / 100, 0xFFFFFF);
+            }
+            draw_text_aligned(
+                ui,
+                hdc,
+                modes[i].label(),
+                rc(row.left + px(32.0, s), row.top, row.right - px(6.0, s), row.bottom),
+                fs(12.0, s),
+                if selected { 600 } else { 500 },
+                if selected { ACCENT_D } else { TEXT },
+                0,
+            );
+        }
+    }
+
+    // 卡片 3：投屏步骤
+    let card2 = rc(side.left, mode_card.bottom + px(12.0, s), side.right, side.bottom);
     if card2.bottom - card2.top < px(120.0, s) {
         return;
     }
+    draw_soft_shadow(hdc, card2, card_r);
     fill_round(hdc, card2, card_r, CARD);
-    stroke_round(hdc, card2, card_r, BORDER, 1);
-    draw_text_aligned(ui, hdc, "如何投屏", rc(x, card2.top + px(13.0, s), x + w, card2.top + px(36.0, s)), fs(14.5, s), 700, TEXT, 0);
+    stroke_round(hdc, card2, card_r, HAIRLINE, 1);
+    draw_text_aligned(ui, hdc, "如何投屏", rc(x, card2.top + px(13.0, s), x + w, card2.top + px(36.0, s)), fs(15.0, s), 700, TEXT, 0);
     let step3 = format!("在列表中选择「{}」", snap.config.device_name);
     let steps = [
         ("1", "手机与电脑连接同一个 Wi‑Fi".to_string(), false),
@@ -858,15 +1035,15 @@ unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
         let hot = *hot;
         let cr = px(9.0, s).max(7);
         let ccy = sy + step_h / 2;
-        fill_ellipse(hdc, x + cr, ccy, cr, cr, if hot { ACCENT } else { ACCENT_L });
+        fill_ellipse(hdc, x + cr, ccy, cr, cr, if hot { ACCENT } else { 0xE8E8ED });
         draw_text_aligned(
             ui,
             hdc,
             num,
             rc(x, ccy - cr, x + 2 * cr, ccy + cr + 1),
             fs(11.0, s),
-            700,
-            if hot { 0xFFFFFF } else { ACCENT_D },
+            600,
+            if hot { 0xFFFFFF } else { SUB },
             1,
         );
         draw_text_aligned(
@@ -875,7 +1052,7 @@ unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
             text,
             rc(x + px(26.0, s), sy, x + w, sy + step_h),
             fs(12.5, s),
-            if hot { 700 } else { 500 },
+            if hot { 600 } else { 500 },
             if hot { ACCENT_D } else { TEXT },
             0,
         );
@@ -884,19 +1061,31 @@ unsafe fn paint_sidebar(hdc: HDC, rt: &Arc<Runtime>, ui: &mut Ui, snap: &Snapsho
     // 说明/排障提示：空间足够时绘制。
     let note_top = sy + px(6.0, s);
     if card2.bottom - note_top >= px(76.0, s) {
-        fill_rect(hdc, rc(x, note_top, x + w, note_top + 1), BORDER);
-        draw_text_aligned(ui, hdc, "找不到设备？", rc(x, note_top + px(8.0, s), x + w, note_top + px(28.0, s)), fs(12.0, s), 700, TEXT, 0);
+        fill_rect(hdc, rc(x, note_top, x + w, note_top + 1), HAIRLINE);
+        draw_text_aligned(ui, hdc, "找不到设备？", rc(x, note_top + px(8.0, s), x + w, note_top + px(28.0, s)), fs(12.0, s), 600, TEXT, 0);
         let note = "确认 Windows 防火墙已允许本程序，并关闭手机代理/VPN 后重试。iPhone 控制中心的「屏幕镜像」使用 AirPlay，本软件不支持。";
         draw_text_wrap(ui, hdc, note, rc(x, note_top + px(30.0, s), x + w, card2.bottom - px(8.0, s)), fs(11.0, s), 500, SUB, false);
+    }
+}
+
+/// 舞台居中柔光：以同心椭圆由外向内从深色过渡到低饱和蓝，营造 iPhone 发布页式的聚光层次。
+unsafe fn draw_stage_glow(hdc: HDC, cx: i32, cy: i32, rx: i32, ry: i32) {
+    let steps = 10;
+    for k in (0..steps).rev() {
+        let t = k as f32 / (steps - 1) as f32;
+        let erx = (rx as f32 * (0.35 + 0.65 * t)) as i32;
+        let ery = (ry as f32 * (0.35 + 0.65 * t)) as i32;
+        let col = lerp_hex(0x0B2F55, 0x05070B, t);
+        fill_ellipse(hdc, cx, cy, erx.max(1), ery.max(1), col);
     }
 }
 
 unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
     let s = l.s;
     let st = l.stage;
-    let rad = px(14.0, s);
+    let rad = px(18.0, s);
     if snap.phase == Phase::Error || snap.phase == Phase::Ended || snap.phase == Phase::Idle {
-        fill_round(hdc, st, rad, STAGE);
+        fill_round_grad(hdc, st, rad, HERO_TOP, HERO_BOTTOM);
     }
     if snap.render_needed {
         // 播放/缓冲/暂停/连接中：视频宿主子窗口覆盖舞台；黑底由子窗口提供。
@@ -907,11 +1096,12 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
     let sw = st.right - st.left;
     match snap.phase {
         Phase::Error => {
+            draw_stage_glow(hdc, cx, cy - px(24.0, s), px(190.0, s), px(150.0, s));
             draw_warning_icon(hdc, ui, cx, cy - px(86.0, s), px(48.0, s));
-            draw_text_aligned(ui, hdc, "播放遇到问题", rc(st.left, cy - px(50.0, s), st.right, cy - px(18.0, s)), fs(20.0, s), 800, 0xFFFFFF, 1);
+            draw_text_aligned(ui, hdc, "播放遇到问题", rc(st.left, cy - px(50.0, s), st.right, cy - px(18.0, s)), fs(21.0, s), 700, 0xFFFFFF, 1);
             let msg = snap.error.clone().unwrap_or_else(|| "播放失败，请重试。".into());
             let mw = (sw - 2 * px(52.0, s)).max(120);
-            draw_text_wrap(ui, hdc, &msg, rc(cx - mw / 2, cy - px(12.0, s), cx + mw / 2, cy + px(66.0, s)), fs(13.0, s), 500, 0xCBD5E1, true);
+            draw_text_wrap(ui, hdc, &msg, rc(cx - mw / 2, cy - px(12.0, s), cx + mw / 2, cy + px(66.0, s)), fs(13.0, s), 500, 0xA1A1A6, true);
             let hover = ui.hover == HitId::Retry;
             draw_button(hdc, ui, l.btn_retry, "重试", BtnIcon::None, true, hover, true, true, s);
             draw_text_aligned(
@@ -921,7 +1111,7 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                 rc(st.left, l.btn_retry.bottom + px(10.0, s), st.right, l.btn_retry.bottom + px(32.0, s)),
                 fs(12.0, s),
                 500,
-                0x94A3B8,
+                0x98989D,
                 1,
             );
             if let Some(code) = &snap.error_code {
@@ -932,16 +1122,17 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                     rc(st.left, st.bottom - px(28.0, s), st.right, st.bottom - px(10.0, s)),
                     fs(10.5, s),
                     500,
-                    0x64748B,
+                    0x6E6E73,
                     1,
                 );
             }
         }
         Phase::Ended => {
+            draw_stage_glow(hdc, cx, cy - px(20.0, s), px(180.0, s), px(130.0, s));
             draw_check_icon(hdc, cx, cy - px(58.0, s), px(24.0, s));
-            draw_text_aligned(ui, hdc, "播放结束", rc(st.left, cy - px(24.0, s), st.right, cy + px(6.0, s)), fs(22.0, s), 800, 0xFFFFFF, 1);
+            draw_text_aligned(ui, hdc, "播放结束", rc(st.left, cy - px(24.0, s), st.right, cy + px(6.0, s)), fs(22.0, s), 700, 0xFFFFFF, 1);
             if !snap.title.is_empty() {
-                draw_text_aligned(ui, hdc, &snap.title, rc(st.left + px(24.0, s), cy + px(10.0, s), st.right - px(24.0, s), cy + px(34.0, s)), fs(14.0, s), 500, 0xCBD5E1, 1);
+                draw_text_aligned(ui, hdc, &snap.title, rc(st.left + px(24.0, s), cy + px(10.0, s), st.right - px(24.0, s), cy + px(34.0, s)), fs(14.0, s), 500, 0xA1A1A6, 1);
             }
             draw_text_aligned(
                 ui,
@@ -950,14 +1141,15 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                 rc(st.left + px(12.0, s), cy + px(46.0, s), st.right - px(12.0, s), cy + px(68.0, s)),
                 fs(12.0, s),
                 500,
-                0x94A3B8,
+                0x86868B,
                 1,
             );
         }
         _ => {
             if snap.uri.is_empty() {
-                draw_cast_icon(hdc, ui, cx, cy - px(84.0, s), px(86.0, s), 0xE2E8F0, 0x38BDF8);
-                draw_text_aligned(ui, hdc, "等待手机投屏", rc(st.left, cy - px(28.0, s), st.right, cy + px(6.0, s)), fs(25.0, s), 800, 0xFFFFFF, 1);
+                draw_stage_glow(hdc, cx, cy - px(40.0, s), px(220.0, s), px(170.0, s));
+                draw_cast_icon(hdc, ui, cx, cy - px(98.0, s), px(80.0, s), 0xF5F5F7, 0x0A84FF);
+                draw_text_aligned(ui, hdc, "等待手机投屏", rc(st.left, cy - px(28.0, s), st.right, cy + px(6.0, s)), fs(26.0, s), 700, 0xFFFFFF, 1);
                 draw_text_aligned(
                     ui,
                     hdc,
@@ -965,17 +1157,16 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                     rc(st.left, cy + px(10.0, s), st.right, cy + px(34.0, s)),
                     fs(14.0, s),
                     500,
-                    0xCBD5E1,
+                    0xA1A1A6,
                     1,
                 );
                 let chip_text = format!("在视频 App 点「TV / 投屏」→ 选择「{}」", snap.config.device_name);
                 let cp = fs(13.5, s);
-                let tw = measure_text(ui, hdc, &chip_text, cp, 700);
-                let chip_w = (tw + px(36.0, s)).min(sw - px(28.0, s));
+                let tw = measure_text(ui, hdc, &chip_text, cp, 600);
+                let chip_w = (tw + px(40.0, s)).min(sw - px(28.0, s));
                 let chip = rc(cx - chip_w / 2, cy + px(40.0, s), cx + chip_w / 2, cy + px(74.0, s));
-                fill_round(hdc, chip, (chip.bottom - chip.top) / 2, 0x1E3A8A);
-                stroke_round(hdc, chip, (chip.bottom - chip.top) / 2, 0x3B82F6, 1);
-                draw_text_aligned(ui, hdc, &chip_text, rc(chip.left + px(10.0, s), chip.top, chip.right - px(10.0, s), chip.bottom), cp, 700, 0xE0F2FE, 1);
+                fill_round_grad(hdc, chip, (chip.bottom - chip.top) / 2, 0x2E9BFF, 0x0071E3);
+                draw_text_aligned(ui, hdc, &chip_text, rc(chip.left + px(12.0, s), chip.top, chip.right - px(12.0, s), chip.bottom), cp, 600, 0xFFFFFF, 1);
                 draw_text_aligned(
                     ui,
                     hdc,
@@ -983,13 +1174,14 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                     rc(st.left + px(12.0, s), cy + px(88.0, s), st.right - px(12.0, s), cy + px(110.0, s)),
                     fs(11.5, s),
                     500,
-                    0x94A3B8,
+                    0x86868B,
                     1,
                 );
             } else {
-                draw_cast_icon(hdc, ui, cx, cy - px(48.0, s), px(56.0, s), 0xE2E8F0, 0x38BDF8);
-                draw_text_aligned(ui, hdc, &snap.title, rc(st.left + px(24.0, s), cy - px(2.0, s), st.right - px(24.0, s), cy + px(28.0, s)), fs(21.0, s), 700, 0xFFFFFF, 1);
-                draw_text_aligned(ui, hdc, &snap.detail, rc(st.left + px(20.0, s), cy + px(34.0, s), st.right - px(20.0, s), cy + px(58.0, s)), fs(13.5, s), 500, 0xCBD5E1, 1);
+                draw_stage_glow(hdc, cx, cy, px(180.0, s), px(130.0, s));
+                draw_cast_icon(hdc, ui, cx, cy - px(48.0, s), px(56.0, s), 0xF5F5F7, 0x0A84FF);
+                draw_text_aligned(ui, hdc, &snap.title, rc(st.left + px(24.0, s), cy - px(2.0, s), st.right - px(24.0, s), cy + px(28.0, s)), fs(21.0, s), 600, 0xFFFFFF, 1);
+                draw_text_aligned(ui, hdc, &snap.detail, rc(st.left + px(20.0, s), cy + px(34.0, s), st.right - px(20.0, s), cy + px(58.0, s)), fs(13.5, s), 500, 0xA1A1A6, 1);
                 draw_text_aligned(
                     ui,
                     hdc,
@@ -997,7 +1189,7 @@ unsafe fn paint_stage(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
                     rc(st.left + px(16.0, s), cy + px(64.0, s), st.right - px(16.0, s), cy + px(86.0, s)),
                     fs(12.0, s),
                     500,
-                    0x94A3B8,
+                    0x86868B,
                     1,
                 );
             }
@@ -1009,9 +1201,9 @@ unsafe fn paint_progress(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout, dar
     let enabled = seekable(snap);
     let pos = ui.drag_progress_ms.unwrap_or(snap.position_ms).clamp(0, snap.duration_ms.max(0));
     let ratio = if snap.duration_ms > 0 { (pos as f32 / snap.duration_ms as f32).clamp(0.0, 1.0) } else { 0.0 };
-    let cur_col = if dark { 0xCBD5E1 } else if enabled { TEXT } else { MUTED };
-    let tot_col = if dark { 0x94A3B8 } else if snap.duration_ms > 0 { SUB } else { MUTED };
-    draw_text_aligned(ui, hdc, &format_clock(pos), l.time_cur, fs(11.5, s), 600, cur_col, 0);
+    let cur_col = if dark { 0xF5F5F7 } else if enabled { TEXT } else { MUTED };
+    let tot_col = if dark { 0xA1A1A6 } else if snap.duration_ms > 0 { SUB } else { MUTED };
+    draw_text_aligned(ui, hdc, &format_clock(pos), l.time_cur, fs(11.5, s), 500, cur_col, 0);
     let total_text = if snap.duration_ms > 0 {
         format_clock(snap.duration_ms)
     } else if !snap.uri.is_empty() {
@@ -1029,24 +1221,29 @@ unsafe fn paint_progress(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout, dar
         let fw = (((tr.right - tr.left) as f32) * ratio) as i32;
         if fw > 2 {
             let fill_r = rc(tr.left, tr.top, tr.left + fw.max(th), tr.bottom);
-            fill_round(hdc, fill_r, th / 2, if dark { 0x38BDF8 } else { ACCENT });
+            if dark {
+                fill_round_grad(hdc, fill_r, th / 2, 0x5AC8FA, 0x0A84FF);
+            } else {
+                fill_round_grad(hdc, fill_r, th / 2, 0x2E9BFF, 0x0071E3);
+            }
         }
     }
     if enabled {
         let hx = tr.left + (((tr.right - tr.left) as f32) * ratio) as i32;
         let cy = (tr.top + tr.bottom) / 2;
         let hr = px(if ui.drag == Some(crate::win_ui::DragKind::Progress) { 8.0 } else { 7.0 }, s).max(5);
-        fill_ellipse(hdc, hx, cy, hr, hr, if dark { 0x38BDF8 } else { ACCENT });
-        fill_ellipse(hdc, hx, cy, (hr * 35 / 100).max(2), (hr * 35 / 100).max(2), 0xFFFFFF);
+        // 白色滑块 + 强调色描边，拖拽时略微放大，状态清晰。
+        fill_ellipse(hdc, hx, cy + 1, hr, hr, if dark { 0x000000 } else { 0xC9C9CF });
+        fill_ellipse(hdc, hx, cy, hr, hr, 0xFFFFFF);
+        stroke_ellipse(hdc, hx, cy, hr, hr, if dark { 0x0A84FF } else { ACCENT }, 2);
     }
 }
 
 unsafe fn paint_volume(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout, dark: bool, s: f32) {
-    let bg_hover = if dark { 0x334155 } else { SOFT_HOVER };
-    if ui.hover == HitId::Mute || (ui.drag == Some(crate::win_ui::DragKind::Volume) && false) {
-        fill_round(hdc, l.btn_mute, px(9.0, s), bg_hover);
+    if ui.hover == HitId::Mute {
+        fill_round(hdc, l.btn_mute, px(10.0, s), if dark { 0x3A3A3C } else { SOFT_HOVER });
     }
-    draw_speaker_icon(hdc, l.btn_mute, if dark { 0xE2E8F0 } else { 0x475569 }, snap.mute);
+    draw_speaker_icon(hdc, l.btn_mute, if dark { 0xF5F5F7 } else { 0x3A3A3C }, snap.mute);
     let tr = l.volume_track;
     let th = tr.bottom - tr.top;
     let vol = ui.drag_volume.unwrap_or(snap.volume).clamp(0, 100);
@@ -1055,13 +1252,22 @@ unsafe fn paint_volume(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout, dark:
     if ratio > 0.0 && !snap.mute {
         let fw = (((tr.right - tr.left) as f32) * ratio) as i32;
         if fw > 2 {
-            fill_round(hdc, rc(tr.left, tr.top, tr.left + fw.max(th), tr.bottom), th / 2, if dark { 0x38BDF8 } else { ACCENT });
+            let fill_r = rc(tr.left, tr.top, tr.left + fw.max(th), tr.bottom);
+            if dark {
+                fill_round_grad(hdc, fill_r, th / 2, 0x5AC8FA, 0x0A84FF);
+            } else {
+                fill_round_grad(hdc, fill_r, th / 2, 0x2E9BFF, 0x0071E3);
+            }
         }
     }
     let hx = tr.left + (((tr.right - tr.left) as f32) * ratio) as i32;
     let cy = (tr.top + tr.bottom) / 2;
     let hr = px(5.5, s).max(4);
-    fill_ellipse(hdc, hx, cy, hr, hr, if snap.mute { if dark { 0x64748B } else { 0xB6C2D2 } } else if dark { 0x38BDF8 } else { ACCENT });
+    let knob = if snap.mute { if dark { 0x98989D } else { 0xB8B8BE } } else { 0xFFFFFF };
+    fill_ellipse(hdc, hx, cy, hr, hr, knob);
+    if !snap.mute {
+        stroke_ellipse(hdc, hx, cy, hr, hr, if dark { 0x0A84FF } else { ACCENT }, 1);
+    }
 }
 
 unsafe fn title_text(snap: &Snapshot) -> String {
@@ -1078,7 +1284,7 @@ unsafe fn paint_controls(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
         paint_progress(hdc, ui, snap, l, true, s);
         let t = title_text(snap);
         let tr = rc(l.title.left, l.title.top, l.title.right, l.title.bottom);
-        draw_text_aligned(ui, hdc, &truncate_chars(&t, 70), tr, fs(13.0, s), 600, 0xE2E8F0, 0);
+        draw_text_aligned(ui, hdc, &truncate_chars(&t, 70), tr, fs(13.0, s), 600, 0xF5F5F7, 0);
         // 右侧显示当前状态
         let detail = if matches!(snap.phase, Phase::Connecting | Phase::Reconnecting | Phase::Buffering) {
             Some(snap.detail.clone())
@@ -1086,7 +1292,7 @@ unsafe fn paint_controls(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
             None
         };
         if let Some(d) = detail {
-            draw_text_aligned(ui, hdc, &d, tr, fs(12.0, s), 600, 0xFBBF24, 2);
+            draw_text_aligned(ui, hdc, &d, tr, fs(12.0, s), 600, 0xFFD60A, 2);
         }
         let (label, icon, play_on, play_hover) = if matches!(snap.phase, Phase::Connecting | Phase::Reconnecting) {
             ("连接中…", BtnIcon::None, false, false)
@@ -1108,7 +1314,7 @@ unsafe fn paint_controls(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
         draw_button(hdc, ui, l.btn_full, "退出全屏", BtnIcon::None, false, ui.hover == HitId::Full, true, true, s);
     } else {
         let t = title_text(snap);
-        draw_text_aligned(ui, hdc, &t, l.title, fs(14.5, s), 700, if snap.uri.is_empty() { SUB } else { TEXT }, 0);
+        draw_text_aligned(ui, hdc, &t, l.title, fs(15.0, s), 600, if snap.uri.is_empty() { SUB } else { TEXT }, 0);
         // 来源/实时状态
         let (right_text, right_color) = if matches!(snap.phase, Phase::Connecting | Phase::Reconnecting | Phase::Buffering) {
             (snap.detail.clone(), if snap.phase == Phase::Reconnecting { AMBER } else { ACCENT })
@@ -1117,7 +1323,7 @@ unsafe fn paint_controls(hdc: HDC, ui: &mut Ui, snap: &Snapshot, l: &Layout) {
         } else {
             ("等待手机投屏".to_string(), SUB)
         };
-        draw_text_aligned(ui, hdc, &right_text, l.source, fs(12.0, s), if matches!(snap.phase, Phase::Connecting | Phase::Reconnecting | Phase::Buffering) { 700 } else { 500 }, right_color, 2);
+        draw_text_aligned(ui, hdc, &right_text, l.source, fs(12.0, s), if matches!(snap.phase, Phase::Connecting | Phase::Reconnecting | Phase::Buffering) { 600 } else { 500 }, right_color, 2);
 
         paint_progress(hdc, ui, snap, l, false, s);
 
@@ -1151,4 +1357,195 @@ unsafe fn paint_fullscreen_chrome(_hdc: HDC, _rt: &Arc<Runtime>, _ui: &mut Ui, _
 fn _unused(rt: &Runtime) -> String {
     let _ = main_hwnd;
     one_line("", 1)
+}
+
+/// 暂停覆盖层中央圆形播放按钮的命中判定（与 paint_pause_overlay 使用相同半径）。
+pub fn pause_in_button(w: i32, h: i32, x: i32, y: i32) -> bool {
+    if w <= 0 || h <= 0 {
+        return false;
+    }
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let r = w.min(h) as f32 * 0.34;
+    let dx = x as f32 - cx;
+    let dy = y as f32 - cy;
+    dx * dx + dy * dy <= r * r
+}
+
+/// 可分离盒模糊（BGRA 像素），用于暂停按钮的虚化背景。
+fn box_blur_bgra(src: &[u8], w: usize, h: usize, radius: usize) -> Vec<u8> {
+    let mut tmp = vec![0u8; src.len()];
+    let mut dst = vec![0u8; src.len()];
+    for y in 0..h {
+        let row = y * w * 4;
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            let x0 = x.saturating_sub(radius);
+            let x1 = (x + radius).min(w - 1);
+            let n = (x1 - x0 + 1) as f32;
+            for sx in x0..=x1 {
+                let i = row + sx * 4;
+                for ch in 0..4 {
+                    acc[ch] += src[i + ch] as f32;
+                }
+            }
+            let o = row + x * 4;
+            for ch in 0..4 {
+                tmp[o + ch] = (acc[ch] / n) as u8;
+            }
+        }
+    }
+    for y in 0..h {
+        for x in 0..w {
+            let mut acc = [0.0f32; 4];
+            let y0 = y.saturating_sub(radius);
+            let y1 = (y + radius).min(h - 1);
+            let n = (y1 - y0 + 1) as f32;
+            for sy in y0..=y1 {
+                let i = (sy * w + x) * 4;
+                for ch in 0..4 {
+                    acc[ch] += tmp[i + ch] as f32;
+                }
+            }
+            let o = (y * w + x) * 4;
+            for ch in 0..4 {
+                dst[o + ch] = (acc[ch] / n) as u8;
+            }
+        }
+    }
+    dst
+}
+
+/// 暂停态中央虚化播放按钮：抓取当前画面区域做盒模糊并暗化，叠加半透明圆形播放按钮。
+/// 通过分层窗口的 per-pixel alpha 提交，仅覆盖视频中心的小块区域，不影响全屏底部控制栏。
+pub unsafe fn paint_pause_overlay(hwnd: HWND, main: HWND, rect: &RECT, _snap: &Snapshot) {
+    use std::ffi::c_void;
+    use std::mem::size_of;
+
+    let w = (rect.right - rect.left).max(32);
+    let h = (rect.bottom - rect.top).max(32);
+    let mem = CreateCompatibleDC(std::ptr::null_mut());
+    if mem.is_null() {
+        return;
+    }
+    let mut bi: BITMAPINFO = std::mem::zeroed();
+    bi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+    bi.bmiHeader.biWidth = w;
+    bi.bmiHeader.biHeight = -h; // top-down DIB
+    bi.bmiHeader.biPlanes = 1;
+    bi.bmiHeader.biBitCount = 32;
+    bi.bmiHeader.biCompression = BI_RGB;
+
+    let mut dst_bits: *mut c_void = std::ptr::null_mut();
+    let bmp = CreateDIBSection(mem, &bi, DIB_RGB_COLORS, &mut dst_bits, std::ptr::null_mut(), 0);
+    if bmp.is_null() || dst_bits.is_null() {
+        DeleteDC(mem);
+        return;
+    }
+    let old_bmp = SelectObject(mem, bmp as HGDIOBJ);
+
+    // 抓取主窗口对应客户区的屏幕画面作为虚化底图；失败时退化为深色渐变背景。
+    let screen_dc = GetDC(std::ptr::null_mut());
+    let src_mem = CreateCompatibleDC(screen_dc);
+    let mut src_bits: *mut c_void = std::ptr::null_mut();
+    let src_bmp = CreateDIBSection(src_mem, &bi, DIB_RGB_COLORS, &mut src_bits, std::ptr::null_mut(), 0);
+    let mut blurred: Option<Vec<u8>> = None;
+    if !screen_dc.is_null() && !src_mem.is_null() && !src_bmp.is_null() && !src_bits.is_null() {
+        let mut pt = POINT { x: rect.left, y: rect.top };
+        ClientToScreen(main, &mut pt);
+        if BitBlt(src_mem, 0, 0, w, h, screen_dc, pt.x, pt.y, SRCCOPY) != 0 {
+            let raw = std::slice::from_raw_parts(src_bits as *const u8, (w * h * 4) as usize);
+            let radius = (w as usize / 28).clamp(3, 8);
+            blurred = Some(box_blur_bgra(raw, w as usize, h as usize, radius));
+        }
+    }
+    if !src_bmp.is_null() {
+        DeleteObject(src_bmp as HGDIOBJ);
+    }
+    if !src_mem.is_null() {
+        DeleteDC(src_mem);
+    }
+    if !screen_dc.is_null() {
+        ReleaseDC(std::ptr::null_mut(), screen_dc);
+    }
+
+    let out = std::slice::from_raw_parts_mut(dst_bits as *mut u8, (w * h * 4) as usize);
+    let cx = w as f32 / 2.0;
+    let cy = h as f32 / 2.0;
+    let halo_r = w.min(h) as f32 * 0.49;
+    let btn_r = w.min(h) as f32 * 0.31;
+    let tri_h = btn_r * 0.56;
+    let tri_left = cx - btn_r * 0.30;
+    let tri_right = cx + btn_r * 0.62;
+    for y in 0..h {
+        for x in 0..w {
+            let i = ((y * w + x) * 4) as usize;
+            let dx = x as f32 - cx;
+            let dy = y as f32 - cy;
+            let dist = (dx * dx + dy * dy).sqrt();
+            let bg_a = if dist <= halo_r - 2.0 {
+                225.0
+            } else if dist >= halo_r + 2.0 {
+                0.0
+            } else {
+                225.0 * (halo_r + 2.0 - dist) / 4.0
+            };
+            if bg_a <= 0.0 {
+                out[i] = 0;
+                out[i + 1] = 0;
+                out[i + 2] = 0;
+                out[i + 3] = 0;
+                continue;
+            }
+            let (br, bg, bb) = match &blurred {
+                Some(b) => (b[i + 2] as f32, b[i + 1] as f32, b[i] as f32),
+                None => (24.0, 34.0, 58.0),
+            };
+            let mut r = br * 0.42;
+            let mut g = bg * 0.42;
+            let mut b = bb * 0.48;
+            let mut a = bg_a;
+            if dist <= btn_r {
+                if btn_r - dist < 2.0 {
+                    r = 255.0;
+                    g = 255.0;
+                    b = 255.0;
+                    a = a.max(235.0);
+                } else {
+                    // 磨砂半透明圆形按钮
+                    r = r * 0.18 + 255.0 * 0.82;
+                    g = g * 0.18 + 255.0 * 0.82;
+                    b = b * 0.18 + 255.0 * 0.82;
+                    a = a.max(215.0);
+                }
+                let fx = x as f32;
+                if fx >= tri_left
+                    && fx <= tri_right
+                    && dy.abs() / tri_h <= 1.0 - (fx - tri_left) / (tri_right - tri_left)
+                {
+                    r = 255.0;
+                    g = 255.0;
+                    b = 255.0;
+                    a = 255.0;
+                }
+            }
+            let af = a / 255.0;
+            out[i] = (b * af) as u8;
+            out[i + 1] = (g * af) as u8;
+            out[i + 2] = (r * af) as u8;
+            out[i + 3] = a as u8;
+        }
+    }
+    let size = SIZE { cx: w, cy: h };
+    let pt0 = POINT { x: 0, y: 0 };
+    let blend = BLENDFUNCTION {
+        BlendOp: AC_SRC_OVER as u8,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: AC_SRC_ALPHA as u8,
+    };
+    let _ = UpdateLayeredWindow(hwnd, std::ptr::null_mut(), std::ptr::null(), &size, mem, &pt0, 0, &blend, ULW_ALPHA);
+    SelectObject(mem, old_bmp);
+    DeleteObject(bmp as HGDIOBJ);
+    DeleteDC(mem);
 }

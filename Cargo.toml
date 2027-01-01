@@ -1,6 +1,6 @@
 [package]
 name = "yc-cast-receiver"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "PC、工控机、服务器端投屏工具-rust编写 — 轻量级 Windows DLNA/UPnP 投屏接收端（Rust + Win32）"
 license = "MIT"

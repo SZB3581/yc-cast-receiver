@@ -1,5 +1,5 @@
 //! 投屏状态机：UPnP 传输状态、UI 阶段、播放子进程生命周期、看门狗与自动重连。
-use crate::config::{log_dir_in, Config};
+use crate::config::{log_dir_in, Config, PlaybackMode};
 use crate::events::{build_avt_event, build_rcs_event, EventManager, EventService};
 use crate::util::{
     format_upnp_time, parse_http_url, parse_upnp_time, redact_url, rewrite_loopback_url, url_filename,
@@ -312,6 +312,20 @@ impl Controller {
         }
         self.notify_ui();
         Ok(name)
+    }
+
+    /// 切换播放模式并立即持久化；通知 UI 刷新托盘与侧栏选中态。
+    pub fn set_playback_mode(&self, mode: PlaybackMode) {
+        {
+            let mut g = self.state.lock().unwrap();
+            if g.cfg.playback_mode == mode {
+                return;
+            }
+            g.cfg.playback_mode = mode;
+        }
+        self.persist_current_config();
+        crate::log_info!("播放模式已切换为 {}", mode.label());
+        self.notify_ui();
     }
 
     /// 托盘菜单切换布尔配置并持久化；返回 None 表示未知配置键。
@@ -698,21 +712,27 @@ impl Controller {
             self.handle_failure(gen, "STALL", format!("提前结束 pos={}ms dur={}ms", pos, dur));
             return;
         }
-        let mut launch_next = false;
+        let mode = self.state.lock().unwrap().cfg.playback_mode;
+        let mut relaunch = false;
         {
             let mut g = self.state.lock().unwrap();
             if gen != g.worker_gen || !g.worker_active || g.end_handled {
                 return;
             }
             g.end_handled = true;
-            if !g.next_uri.is_empty() {
-                let next_uri = std::mem::take(&mut g.next_uri);
-                let next_meta = std::mem::take(&mut g.next_meta);
-                let (title, artist) = extract_title(&next_meta, &next_uri);
-                g.uri = next_uri;
-                g.uri_meta = next_meta;
-                g.title = title;
-                g.artist = artist;
+            let next_available = !g.next_uri.is_empty();
+            let auto_next = mode == PlaybackMode::AutoNext && next_available;
+            if mode == PlaybackMode::Loop || auto_next {
+                // 循环当前视频：复用当前 URI；自动下一个：消费控制端预置的 next_uri。
+                if auto_next {
+                    let next_uri = std::mem::take(&mut g.next_uri);
+                    let next_meta = std::mem::take(&mut g.next_meta);
+                    let (title, artist) = extract_title(&next_meta, &next_uri);
+                    g.uri = next_uri;
+                    g.uri_meta = next_meta;
+                    g.title = title;
+                    g.artist = artist;
+                }
                 g.position_ms = 0;
                 g.duration_ms = 0;
                 g.last_worker_time_ms = 0;
@@ -723,10 +743,11 @@ impl Controller {
                 g.phase = Phase::Connecting;
                 g.transport = "TRANSITIONING";
                 g.transport_status = "OK";
-                g.detail = "正在播放下一项…".into();
+                g.detail = if mode == PlaybackMode::Loop { "循环播放当前视频…".into() } else { "正在播放下一项…".into() };
                 g.connect_deadline = None;
-                launch_next = true;
+                relaunch = true;
             } else {
+                // 仅播放当前视频，或自动下一个模式下没有下一项：正常结束，UI 自动收起至托盘。
                 g.phase = Phase::Ended;
                 g.transport = "STOPPED";
                 g.transport_status = "OK";
@@ -743,7 +764,7 @@ impl Controller {
         self.take_worker(true);
         self.emit_avt();
         self.notify_ui();
-        if launch_next {
+        if relaunch {
             self.request_render();
         }
     }

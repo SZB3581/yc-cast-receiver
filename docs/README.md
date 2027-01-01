@@ -1,4 +1,4 @@
-# PC、工控机、服务器端投屏工具-rust编写（YCCastReceiver）v1.1.0
+# PC、工控机、服务器端投屏工具-rust编写（YCCastReceiver）v1.2.0
 
 轻量级 Windows 桌面投屏接收软件：常驻托盘、默认不弹窗；手机视频 App 在同一 Wi-Fi 下发现名为 **「PC投屏工具」**（默认显示名称，可自定义）的设备后，把视频画面和声音实时投到电脑上播放。核心服务用 **Rust 原生 Win32** 实现，仅在投屏播放期间按需启动独立的 VLC 播放子进程，空闲时几乎不占资源。
 
@@ -10,12 +10,15 @@
 - **设备名称可自定义**：默认显示为 **「PC投屏工具」**；在主界面点「修改名称」或托盘菜单「修改投屏显示名称…」即可改名（1–24 个字符），保存后设备描述 `friendlyName`、窗口标题、托盘提示与界面文案立即同步，无需重启（见第 7 节）。
 - **轻量后台常驻**：启动后默认隐藏到系统托盘，不弹出主界面；空闲时不加载播放内核。
 - **开机自启**：默认写入当前用户注册表 `HKCU\...\Run`（`"<exe>" --autostart`），登录后自动静默驻留；无需管理员权限。
+- **默认值**：`auto_start` 默认 `true`（开机自启），`playback_mode` 默认 `single`（仅播放当前投屏视频，播完自动收起至托盘待机）；旧配置缺少 `playback_mode` 字段时同样按 `single` 处理。
 - **按需播放**：点播时才启动独立子进程 `YCCastReceiver.exe --player-worker` 加载 libVLC；停止或播放结束后子进程退出并释放内存。
 - **完整播控**：播放 / 暂停 / 继续 / 停止 / 拖动进度 / 音量 / 静音 / 重试，支持 UPnP `SetAVTransportURI`、`Play`、`Pause`、`Stop`、`Seek`、`GetTransportInfo`、`GetPositionInfo` 及 RenderingControl 音量、静音、预设接口，并推送 `LastChange` 事件。
 - **音视频同步**：由 VLC 统一解复用、解码与输出（`--avcodec-hw=any` 开启硬解，失败自动回退软件解码）。
 - **断线自动重连**：首帧超时、播放无进展（卡顿）、播放进程异常退出、点播流异常提前结束都会触发重连；按次数递增退避，并从断点位置续播；达到上限后给出中文失败提示。
 - **单实例**：重复启动不会多开；再次启动（带 `--show`）会唤起已有实例的主界面。
-- **界面简洁**：自绘主窗口显示状态、设备名称、本机地址、投屏三步指引、进度条与控制按钮；支持 F11 全屏、Esc 退出全屏、空格播放/暂停；关闭按钮只隐藏到托盘。
+- **界面简洁**：自绘主窗口采用参考苹果 iPhone 官网的视觉语言——`#F5F5F7` 浅灰留白底、纯白圆角卡片与柔和投影、发丝线分隔、深色渐变舞台与柔光、蓝色渐变胶囊主按钮；窗口变窄时自动收起侧栏并等比缩放，适配不同窗口尺寸。支持 F11 全屏、Esc 退出全屏、空格播放/暂停；关闭按钮静默隐藏到托盘，不弹提示。
+- **播放模式**：侧栏与托盘菜单「播放模式」提供三种模式并即时持久化到 `config.json` 的 `playback_mode`——**仅播放当前投屏视频**（默认，播完自动收起至托盘待机）/ **循环播放当前投屏视频** / **自动播放下一个视频（当前模式）**。
+- **暂停覆盖层与空格键**：暂停时画面中央显示带虚化背景的圆形播放按钮（置顶分层弹窗，不抢焦点，点击恢复播放）；播放过程中按空格切换播放/暂停，仅在播放/暂停阶段生效，忽略按住不放的自动重复，焦点在输入框等可编辑控件时不响应。
 - **真全屏与抖音式控制栏**：收到播放任务并开始播放时自动进入真全屏，画面铺满整个屏幕、不保留底部控制区占位；全屏默认只显示画面，仅在检测到鼠标移动时显示底部控制栏，鼠标停止移动约 3 秒后自动隐藏。
 
 ---
@@ -35,7 +38,7 @@
 
 ### 3.1 安装包
 
-运行 `dist\PCCastTool-Rust-Setup-1.1.0.exe`：
+运行 `dist\PCCastTool-Rust-Setup-1.2.0.exe`：
 
 1. 选择安装目录（默认 `C:\Program Files\YCCastReceiver`）。
 2. 附加任务默认勾选「添加 Windows 防火墙放行规则（私有/域网络）」；可按需勾选「创建桌面快捷方式」。
@@ -45,7 +48,7 @@
 
 - 写入当前用户自启项 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YCCastReceiver = "<安装目录>\YCCastReceiver.exe" --autostart`（安装完即生效，不依赖程序先运行一次；程序每次启动也会按配置重新同步该值）；
 - 默认勾选并执行防火墙放行规则（仅 `private,domain` 配置文件，放行安装目录下的 `YCCastReceiver.exe`）；
-- 支持静默安装：`PCCastTool-Rust-Setup-1.1.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="目标目录"] /LOG="日志路径"`（静默模式下不会弹出「立即启动」勾选框，安装器会自动尝试后台启动一次）；覆盖安装旧版时会清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
+- 支持静默安装：`PCCastTool-Rust-Setup-1.2.0.exe /VERYSILENT /SUPPRESSMSGBOXES /NORESTART [/DIR="目标目录"] /LOG="日志路径"`（静默模式下不会弹出「立即启动」勾选框，安装器会自动尝试后台启动一次）；覆盖安装旧版时会清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
 
 > 打包说明：本机为 Windows 10 1607（build 14393）。Inno Setup 7.1.1 若启用 `ArchitecturesInstallIn64BitMode` 会切换到 64 位安装器模式，在该环境下所有 `[Run]` 子进程创建都会以错误 87 失败并弹窗；因此脚本刻意保持 **32 位安装模式**（`{sys}` 指向 `SysWOW64`，`netsh/taskkill/cmd` 均为 32 位程序，实测正常），安装目录用 `{commonpf64}` 显式落到 `C:\Program Files`。末尾启动 64 位主程序时经由 32 位 `cmd.exe /c start` 间接拉起，失败也不会弹窗。
 
@@ -97,7 +100,10 @@
 - 右侧信息卡：本机设备名称 **PC投屏工具**（默认名称）及其右上角「修改名称」按钮、局域网地址 `IP:端口`、投屏服务状态、断线自动重连状态、投屏三步指引与排障提示。修改名称会弹出对话框（输入框、`恢复默认` / `取消` / `保存`），保存后立即生效。
 - 底部控制栏：播放/暂停、停止、音量、静音、进度条（可拖动）、全屏；失败时出现「重试」。
 - 全屏交互：播放任务开始时自动进入真全屏（无边框、覆盖任务栏，视频窗口占满整屏）；全屏默认隐藏控制栏，只有鼠标移动才显示底部悬浮控制栏（不缩小视频画面），静止约 3 秒自动隐藏；`F11`/`Esc`/「退出全屏」回到普通窗口，播放不中断。
-- 快捷键：`F11` 全屏 / 退出全屏，`Esc` 退出全屏，`空格` 播放/暂停。
+- 播放模式：侧栏「播放模式」卡片三选一（仅播放当前投屏视频（默认）/ 循环播放当前投屏视频 / 自动播放下一个视频（当前模式）），点击即时生效并写入 `config.json`；托盘菜单「播放模式」子菜单同步。
+- 暂停覆盖层：处于暂停状态且画面可见时，在视频区正中显示虚化背景的圆形播放按钮（抓取当前画面做盒模糊后压暗，叠加半透明磨砂圆与白色播放三角），点击即恢复播放；全屏时窗口同步置顶（TOPMOST），确保浮在视频画面之上；不抢焦点、不进任务栏；恢复播放、停止、收起至托盘、离开全屏时立即隐藏。
+- 关闭按钮：静默最小化到后台托盘，不弹出任何气泡/提示框、不显示空白窗口、不抢焦点。
+- 快捷键：`F11` 全屏 / 退出全屏，`Esc` 退出全屏，`空格` 播放/暂停（仅 `正在投屏 / 缓冲中 / 已暂停` 阶段生效；按住不放的自动重复按键忽略；键盘焦点位于输入框等可编辑控件时不响应；重命名对话框打开时拥有独立模态消息循环，空格只输入到其编辑框）。
 
 ### 5.2 托盘右键菜单
 
@@ -178,7 +184,7 @@
 | `--first-run` | 启动后显示一次「已后台运行」托盘气泡 |
 | `--config-dir <目录>` | 使用指定数据目录（测试/多配置隔离） |
 | `--port <端口>` / `--http-port <端口>` | 覆盖 HTTP 监听端口（1024–65535） |
-| `--version` | 打印应用名与版本号后退出（如 `PC、工控机、服务器端投屏工具-rust编写 1.1.0`；GUI 子系统程序需重定向输出，如 `YCCastReceiver.exe --version > ver.txt`） |
+| `--version` | 打印应用名与版本号后退出（如 `PC、工控机、服务器端投屏工具-rust编写 1.2.0`；GUI 子系统程序需重定向输出，如 `YCCastReceiver.exe --version > ver.txt`） |
 | `--player-worker --hwnd <h> --vlc-dir <d> [--caching-ms n] [--hardware-decode 0|1]` | 内部播放子进程入口，不应手动调用 |
 
 数据文件：
@@ -256,7 +262,7 @@
 
 > 结论：空闲时保持 10 MB 级内存与 0.1% 单核级 CPU；播放时内存主要由 VLC 子进程占用，停止即释放。
 
-### 10.3 安装包实测（2026-12-30，`dist\PCCastTool-Rust-Setup-1.1.0.exe`，约 31.4 MB）
+### 10.3 安装包实测（历史记录：2026-12-30，`dist\PCCastTool-Rust-Setup-1.2.0.exe`，约 31.4 MB）
 
 | 步骤 | 实测结果 |
 | --- | --- |
@@ -269,7 +275,7 @@
 | 卸载（`unins000.exe /VERYSILENT`） | 进程被结束；`C://Program Files\YCCastReceiver` 目录删除；开始菜单文件夹与快捷方式删除；`Run` 值删除；防火墙规则删除；卸载注册表项删除（首次调用因文件占用返回 1，重试一次退出码 0 且清理完整） |
 | 残留 | 仅 `%APPDATA%\YCCastReceiver`（用户配置/日志，按设计保留） |
 
-> 历史版本：v1.0.0 安装包（`YCCastReceiver-Setup-1.0.0.exe`，2026-12-26）同样通过静默安装/卸载与 23/23 验收；v1.1.0 起安装包更名为 `PCCastTool-Rust-Setup-1.1.0.exe`，覆盖安装时自动清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
+> 历史版本：v1.0.0 安装包（`YCCastReceiver-Setup-1.0.0.exe`，2026-12-26）同样通过静默安装/卸载与 23/23 验收；v1.1.0 起安装包更名为 `PCCastTool-Rust-Setup-1.2.0.exe`（v1.2.0 为 `PCCastTool-Rust-Setup-1.2.0.exe`），覆盖安装时自动清理旧版开始菜单分组「YC投屏接收端」与同名防火墙规则。
 
 
 > 环境限制说明：本机在自动化会话（受限沙箱）中运行安装器时，**32 位进程无法拉起 64 位程序**（连 `SysWOW64\cmd.exe` 启动 `notepad.exe` 副本都会被拒），因此安装器末尾「立即后台启动」一步在沙箱会话里不会真正拉起进程（但不会报错，自启项已写好，注销/重启或正常双击开始菜单图标即可运行）。在桌面正常双击安装包（不在沙箱里）时 `cmd /c start` 可正常拉起主程序。首次实测时若看到 `CreateProcess 失败；错误代码 87` 弹窗，即旧版脚本启用了 64 位安装模式所致，已在当前脚本中规避。
@@ -280,7 +286,7 @@
 
 | 编号 | 验收项 | 操作/检查方法 | 通过标准 |
 | --- | --- | --- | --- |
-| A1 | 安装与卸载 | 双击运行 `dist\PCCastTool-Rust-Setup-1.1.0.exe` 完成安装（或 `/?` 查看静默参数）；确认 `C://Program Files\YCCastReceiver`、开始菜单「PC、工控机、服务器端投屏工具-rust编写」、`HKCU\...\Run\YCCastReceiver`、`netsh advfirewall firewall show rule name="PC、工控机、服务器端投屏工具-rust编写"`；再执行开始菜单里的卸载 | 安装全程无错误弹窗；上述四项均存在/生效；卸载后进程结束、程序目录/开始菜单/自启项/防火墙规则全部清除（配置日志 `%APPDATA%\YCCastReceiver` 保留） |
+| A1 | 安装与卸载 | 双击运行 `dist\PCCastTool-Rust-Setup-1.2.0.exe` 完成安装（或 `/?` 查看静默参数）；确认 `C://Program Files\YCCastReceiver`、开始菜单「PC、工控机、服务器端投屏工具-rust编写」、`HKCU\...\Run\YCCastReceiver`、`netsh advfirewall firewall show rule name="PC、工控机、服务器端投屏工具-rust编写"`；再执行开始菜单里的卸载 | 安装全程无错误弹窗；上述四项均存在/生效；卸载后进程结束、程序目录/开始菜单/自启项/防火墙规则全部清除（配置日志 `%APPDATA%\YCCastReceiver` 保留） |
 | A2 | 默认隐藏启动 | 无参数启动或重启电脑登录后观察 | 不弹出主界面，托盘出现图标，任务管理器仅一个 `YCCastReceiver.exe` 且内存约 10–15 MB |
 | A3 | 开机自启 | 安装后首次启动，注销/重启 Windows 并登录（或查看 `HKCU\Software\Microsoft\Windows\CurrentVersion\Run\YCCastReceiver`） | 无需手动打开即已驻留托盘；注册表值为 `"<安装目录>\YCCastReceiver.exe" --autostart` |
 | A4 | 自定义设备名 | 主界面点「修改名称」或托盘菜单「修改投屏显示名称…」输入新名称并保存；浏览器打开 `/description.xml`；手机投屏列表查看；再点「恢复默认」 | 默认显示 **PC投屏工具**；保存后 `friendlyName`、窗口标题、界面文案立即变为新名称并写入 `config.json` 的 `device_name`；空名称被拒绝；「恢复默认」还原 **PC投屏工具** |
@@ -297,6 +303,7 @@
 | A15 | 真全屏与自动全屏 | 运行 `python tests/test_fullscreen_ui.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 24/24 passed`：播放任务开始自动真全屏、视频窗口占满整屏、默认隐藏控制栏、鼠标移动显示悬浮控制栏、静止约 3 秒自动隐藏、点击控制栏按钮有效、Esc 退出后播放继续 |
 | A16 | 播放收起与关闭稳定性 | 运行 `python tests/test_playback_cleanup.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 37/37 passed`：拖动进度条松手不卡死；播放中/全屏/待机点击关闭按钮 1 秒内完成并保持响应；播放结束或停止后自动收起至托盘待机，主窗口与视频宿主均不可见、非全屏且非置顶 |
 | A17 | 设备名自定义自动化 | 运行 `python tests/test_device_name.py`（自动启动被测程序并使用独立配置目录） | 输出 `RESULT: 12/12 passed`：配置预置名称规范化、改名对话框、空名称拒绝、`friendlyName`/标题/配置即时同步、恢复默认 |
+| A18 | 交互优化自动化（空格键 / 暂停覆盖层 / 播放模式 / 静默收起 / 默认值） | 运行 `python tests/test_playback_modes.py`（自动启动本机 HTTP 媒体服务与被测程序） | 输出 `RESULT: 49/49 passed`：默认 `auto_start=true` 与 `playback_mode=single`；关闭无气泡静默最小化；空格键暂停/恢复、按住重复不触发、待机不触发；暂停中央虚化按钮在全屏/普通窗口均居中显示、全屏时置顶且可点中、点击恢复播放；仅播放当前播完自动收起且不播下一项；循环重播进度回绕；自动下一个切换下一视频 |
 
 ---
 
@@ -351,7 +358,7 @@ cargo build --release --offline
 
 - 仅依赖 crates：`serde_json`、`roxmltree`、`winreg`、`if-addrs`、`socket2`、`time`、`windows-sys`；不使用 C/C++ 构建脚本。
 - 图标生成：`python tools/gen_icons.py`（需要 Pillow）。
-- 安装包编译：安装 Inno Setup 6/7 后执行 `ISCC.exe installer\YCCastReceiver.iss`，输出到 `dist\PCCastTool-Rust-Setup-1.1.0.exe`。
+- 安装包编译：安装 Inno Setup 6/7 后执行 `ISCC.exe installer\YCCastReceiver.iss`，输出到 `dist\PCCastTool-Rust-Setup-1.2.0.exe`。
 - 测试素材生成：`python tests/gen_test_avi.py testdata/sample.avi 12` 生成 MJPEG+PCM 的 AVI，再用 ffmpeg 转成 `testdata/sample_ff.mp4`（H.264+AAC）。`testdata/` 为测试产物，不随安装包发布。
 
 ---

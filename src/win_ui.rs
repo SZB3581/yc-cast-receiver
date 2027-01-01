@@ -1,5 +1,6 @@
 //! 原生 Win32 托盘程序：启动隐藏、单实例、托盘菜单、自绘主窗口与输入处理。
 use crate::autostart;
+use crate::config::PlaybackMode;
 use crate::controller::{
     Controller, Phase, Snapshot, WM_APP_ENSURE_RENDER, WM_APP_OPEN_CONFIG, WM_APP_OPEN_LOGS, WM_APP_SHOW, WM_APP_STATE,
     WM_APP_TRAY,
@@ -15,15 +16,16 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::*;
 use windows_sys::Win32::Graphics::Gdi::{
-    CreateFontW, CreateSolidBrush, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect, MonitorFromWindow,
+    ClientToScreen, CreateFontW, CreateSolidBrush, DeleteObject, GetDC, GetDeviceCaps, GetMonitorInfoW, InvalidateRect,
+    MonitorFromWindow,
     ReleaseDC, ScreenToClient, SelectObject, ValidateRect, CLEARTYPE_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET,
     DEFAULT_PITCH, FF_DONTCARE, FW_NORMAL, HGDIOBJ, LOGPIXELSX, MONITORINFO, MONITOR_DEFAULTTONEAREST, OUT_DEFAULT_PRECIS,
 };
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::UI::Controls::{EM_SETSEL, EM_SETLIMITTEXT, WM_MOUSELEAVE};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    EnableWindow, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_ESCAPE, VK_F11, VK_SPACE, TME_LEAVE,
-    TRACKMOUSEEVENT,
+    EnableWindow, GetFocus, ReleaseCapture, SetCapture, SetFocus, TrackMouseEvent, VK_ESCAPE, VK_F11, VK_SPACE,
+    TME_LEAVE, TRACKMOUSEEVENT,
 };
 use windows_sys::Win32::UI::Shell::*;
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -31,11 +33,13 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 pub const MAIN_CLASS: &str = "YCCastReceiverMain";
 pub const VIDEO_CLASS: &str = "YCCastVideoHost";
 pub const OVERLAY_CLASS: &str = "YCCastOverlayBar";
+pub const PAUSE_CLASS: &str = "YCCastPauseOverlay";
 
 static GLOBAL: OnceLock<Arc<Runtime>> = OnceLock::new();
 static HWND_MAIN: AtomicIsize = AtomicIsize::new(0);
 static HWND_VIDEO: AtomicIsize = AtomicIsize::new(0);
 static HWND_OVERLAY: AtomicIsize = AtomicIsize::new(0);
+static HWND_PAUSE: AtomicIsize = AtomicIsize::new(0);
 
 /// 全屏时鼠标停止移动多久后自动隐藏底部控制栏（毫秒）。
 const FS_IDLE_HIDE_MS: u64 = 3000;
@@ -51,6 +55,9 @@ pub enum HitId {
     Progress,
     Volume,
     Rename,
+    ModeSingle,
+    ModeLoop,
+    ModeAutoNext,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -86,8 +93,9 @@ pub struct Ui {
     pub has_onscreen_pos: bool,
     pub last_sig: String,
     pub last_phase: Phase,
-    pub hide_balloon_shown: bool,
     pub video_shown: bool,
+    pub pause_shown: bool,
+    pub pause_sig: String,
     pub dpi_scale: f32,
     pub last_render_needed: bool,
     pub last_title: String,
@@ -142,8 +150,9 @@ impl Runtime {
                 has_onscreen_pos: true,
                 last_sig: String::new(),
                 last_phase: Phase::Idle,
-                hide_balloon_shown: false,
                 video_shown: false,
+                pause_shown: false,
+                pause_sig: String::new(),
                 dpi_scale: scale,
                 last_render_needed: false,
                 last_title: String::new(),
@@ -344,6 +353,26 @@ unsafe fn create_windows(rt: &Arc<Runtime>) -> Result<(), String> {
     };
     let _ = RegisterClassExW(&owc);
 
+    // 暂停中央虚化播放按钮覆盖层：分层子窗口，仅在暂停态显示，位于视频与控制栏覆盖层之上。
+    let pcls = wide(PAUSE_CLASS);
+    let pwc = WNDCLASSEXW {
+        cbSize: size_of::<WNDCLASSEXW>() as u32,
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(pause_wndproc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: hinst,
+        hIcon: std::ptr::null_mut(),
+        hCursor: cursor,
+        hbrBackground: std::ptr::null_mut(),
+        lpszMenuName: std::ptr::null(),
+        lpszClassName: pcls.as_ptr(),
+        hIconSm: std::ptr::null_mut(),
+    };
+    if RegisterClassExW(&pwc) == 0 && GetLastError() != ERROR_CLASS_ALREADY_EXISTS {
+        crate::log_warn!("暂停覆盖层窗口类注册失败：{}", GetLastError());
+    }
+
     let rect = compute_initial_rect(rt.ui.lock().unwrap().dpi_scale);
     let title_text = format!("{} — {}", APP_NAME, rt.ctrl.device_name());
     let title = wide(&title_text);
@@ -407,6 +436,27 @@ unsafe fn create_windows(rt: &Arc<Runtime>) -> Result<(), String> {
     if !overlay.is_null() {
         HWND_OVERLAY.store(overlay as isize, Ordering::SeqCst);
     }
+    // 注意：Windows 10 1607 等旧版本不支持 WS_EX_LAYERED 子窗口（CreateWindowEx 返回 0），
+    // 因此暂停覆盖层采用「归属主窗口的顶层分层弹窗」：始终浮于主窗口之上、不进任务栏、不抢焦点。
+    let pause = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+        pcls.as_ptr(),
+        wide("pause").as_ptr(),
+        WS_POPUP,
+        0,
+        0,
+        16,
+        16,
+        hwnd,
+        std::ptr::null_mut(),
+        hinst,
+        std::ptr::null(),
+    );
+    if !pause.is_null() {
+        HWND_PAUSE.store(pause as isize, Ordering::SeqCst);
+    } else {
+        crate::log_warn!("暂停覆盖层窗口创建失败：{}", GetLastError());
+    }
     {
         let mut ui = rt.ui.lock().unwrap();
         ui.app_icon = app_icon;
@@ -426,6 +476,10 @@ pub fn video_hwnd() -> HWND {
 
 pub fn overlay_hwnd() -> HWND {
     HWND_OVERLAY.load(Ordering::SeqCst) as HWND
+}
+
+pub fn pause_hwnd() -> HWND {
+    HWND_PAUSE.load(Ordering::SeqCst) as HWND
 }
 
 unsafe fn add_tray(hwnd: HWND, rt: &Arc<Runtime>, ui: &mut Ui) {
@@ -525,7 +579,7 @@ fn phase_label(s: &Snapshot) -> &'static str {
 
 fn snapshot_sig(s: &Snapshot, ui: &Ui) -> String {
     format!(
-        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
         s.phase.as_str(),
         s.transport,
         s.detail,
@@ -538,10 +592,12 @@ fn snapshot_sig(s: &Snapshot, ui: &Ui) -> String {
         s.config.device_name,
         s.config.reconnect_enabled as u8,
         s.config.hardware_decode as u8,
+        s.config.playback_mode.as_str(),
         ui.fullscreen as u8,
         ui.fs_controls_visible as u8,
         ui.hover as u8,
-        ui.drag.is_some() as u8
+        ui.drag.is_some() as u8,
+        ui.pause_shown as u8
     )
 }
 
@@ -726,6 +782,7 @@ unsafe fn leave_fullscreen_state_locked(hwnd: HWND, ui: &mut Ui) {
         ShowWindow(ov, SW_HIDE);
         ui.overlay_shown = false;
     }
+    hide_pause_overlay_locked(ui);
     let sr = ui.saved_rect;
     if ui.saved_style != 0 {
         SetWindowLongPtrW(hwnd, GWL_STYLE, ui.saved_style);
@@ -760,12 +817,22 @@ unsafe fn exit_fullscreen_locked(hwnd: HWND, ui: &mut Ui) {
     InvalidateRect(hwnd, std::ptr::null(), 0);
 }
 
+unsafe fn hide_pause_overlay_locked(ui: &mut Ui) {
+    let p = pause_hwnd();
+    if !p.is_null() && ui.pause_shown {
+        ShowWindow(p, SW_HIDE);
+        ui.pause_shown = false;
+        ui.pause_sig.clear();
+    }
+}
+
 /// 退出全屏并回到后台隐藏态（原先隐藏运行，或播放结束/停止后自动收起时使用）。
 unsafe fn exit_fullscreen_hidden_locked(hwnd: HWND, ui: &mut Ui) {
     if !ui.fullscreen {
         return;
     }
     leave_fullscreen_state_locked(hwnd, ui);
+    hide_pause_overlay_locked(ui);
     ui.user_visible = false;
     ui.ghost = false;
     ShowWindow(hwnd, SW_HIDE);
@@ -793,6 +860,7 @@ unsafe fn collapse_to_tray_locked(hwnd: HWND, ui: &mut Ui) {
         ShowWindow(host, SW_HIDE);
         ui.video_shown = false;
     }
+    hide_pause_overlay_locked(ui);
     ShowWindow(hwnd, SW_HIDE);
     ui.last_sig.clear();
     ui.overlay_sig.clear();
@@ -810,13 +878,14 @@ unsafe fn toggle_fullscreen_locked(hwnd: HWND, ui: &mut Ui) {
 }
 
 unsafe fn hide_ui_to_tray_locked(hwnd: HWND, ui: &mut Ui, rt: &Arc<Runtime>) {
-    // 关闭按钮只隐藏到托盘：若正全屏，直接恢复普通窗口样式/位置后转入离屏待命，
-    // 不再经过“显示普通窗口 + 抢焦点”的路径，避免闪烁、黑框与焦点干扰。
+    // 关闭按钮静默最小化到后台托盘：不弹任何气泡/提示框、不显示空白中间窗口、不抢焦点。
+    // 若正全屏，直接恢复普通窗口样式/位置后转入离屏待命，避免闪烁与黑框。
     if ui.fullscreen {
         leave_fullscreen_state_locked(hwnd, ui);
     }
     cancel_drag_locked(ui);
     ui.user_visible = false;
+    hide_pause_overlay_locked(ui);
     let snap = rt.ctrl.snapshot();
     if snap.render_needed {
         ghost_show_locked(hwnd, ui);
@@ -835,11 +904,6 @@ unsafe fn hide_ui_to_tray_locked(hwnd: HWND, ui: &mut Ui, rt: &Arc<Runtime>) {
         ui.ghost = false;
         ui.last_sig.clear();
         ui.overlay_sig.clear();
-    }
-    if !ui.hide_balloon_shown {
-        ui.hide_balloon_shown = true;
-        let info = format!("仍在后台运行。点击托盘图标可重新打开；手机投屏列表中选择「{}」", rt.ctrl.device_name());
-        balloon_locked(hwnd, ui, &format!("{} 已最小化到托盘", APP_NAME), &info, true);
     }
 }
 
@@ -914,6 +978,58 @@ pub unsafe fn update_video_host(hwnd: HWND, ui: &mut Ui, snap: &Snapshot) {
         }
     }
     update_overlay_locked(hwnd, ui, snap, &l);
+    update_pause_overlay_locked(hwnd, ui, snap, &l);
+}
+
+/// 暂停态中央虚化播放按钮：仅当画面可见且处于暂停时显示，位于视频与控制栏覆盖层之上。
+unsafe fn update_pause_overlay_locked(hwnd: HWND, ui: &mut Ui, snap: &Snapshot, l: &crate::ui_paint::Layout) {
+    let p = pause_hwnd();
+    if p.is_null() {
+        return;
+    }
+    let show = snap.phase == Phase::Paused && ui.user_visible && ui.video_shown;
+    if !show {
+        hide_pause_overlay_locked(ui);
+        return;
+    }
+    let v = l.video;
+    let vw = v.right - v.left;
+    let vh = v.bottom - v.top;
+    if vw <= 0 || vh <= 0 {
+        hide_pause_overlay_locked(ui);
+        return;
+    }
+    let side = (crate::ui_paint::px(172.0, l.s)).max(120).min((vw.min(vh) * 3 / 4).max(120));
+    let cx = (v.left + v.right) / 2;
+    let cy = (v.top + v.bottom) / 2;
+    let r = RECT { left: cx - side / 2, top: cy - side / 2, right: cx + side / 2, bottom: cy + side / 2 };
+    let sig = format!(
+        "{}|{}|{}|{}|{}|{}",
+        r.left,
+        r.top,
+        r.right,
+        r.bottom,
+        snap.title,
+        ui.fullscreen as u8
+    );
+    // 顶层弹窗使用屏幕坐标定位：把主窗口客户区矩形换算为屏幕矩形。
+    let mut origin = POINT { x: 0, y: 0 };
+    ClientToScreen(hwnd, &mut origin);
+    let sx = origin.x + r.left;
+    let sy = origin.y + r.top;
+    // 全屏主窗口是置顶（TOPMOST）窗口，覆盖层必须同为置顶才能浮在画面之上；普通窗口时置于普通层。
+    let z = if ui.fullscreen { HWND_TOPMOST } else { HWND_TOP };
+    if !ui.pause_shown {
+        SetWindowPos(p, z, sx, sy, side, side, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+        ui.pause_shown = true;
+        ui.pause_sig.clear();
+    } else {
+        SetWindowPos(p, z, sx, sy, side, side, SWP_NOACTIVATE);
+    }
+    if sig != ui.pause_sig {
+        ui.pause_sig = sig;
+        crate::ui_paint::paint_pause_overlay(p, hwnd, &r, snap);
+    }
 }
 
 // ---------------- 托盘菜单 ----------------
@@ -941,6 +1057,23 @@ unsafe fn show_tray_menu(hwnd: HWND, rt: &Arc<Runtime>) {
     let can_stop = !s.uri.is_empty();
     append_item(menu, MF_STRING | if can_stop { 0 } else { MF_GRAYED }, 103, "停止投屏");
     append_item(menu, MF_SEPARATOR, 0, "");
+    let mode_menu = CreatePopupMenu();
+    if !mode_menu.is_null() {
+        for (id, mode) in [
+            (140usize, PlaybackMode::Single),
+            (141usize, PlaybackMode::Loop),
+            (142usize, PlaybackMode::AutoNext),
+        ] {
+            append_item(
+                mode_menu,
+                MF_STRING | if s.config.playback_mode == mode { MF_CHECKED } else { 0 },
+                id,
+                mode.label(),
+            );
+        }
+        let caption = wide("播放模式");
+        AppendMenuW(menu, MF_POPUP | MF_STRING, mode_menu as usize, caption.as_ptr());
+    }
     append_item(menu, MF_STRING | if s.config.reconnect_enabled { MF_CHECKED } else { 0 }, 110, "断线自动重连");
     append_item(menu, MF_STRING | if s.config.auto_start { MF_CHECKED } else { 0 }, 111, "开机自动启动");
     append_item(menu, MF_STRING | if s.config.hardware_decode { MF_CHECKED } else { 0 }, 112, "硬件解码加速");
@@ -964,6 +1097,9 @@ unsafe fn show_tray_menu(hwnd: HWND, rt: &Arc<Runtime>) {
         std::ptr::null(),
     );
     let _ = DestroyMenu(menu);
+    if !mode_menu.is_null() {
+        let _ = DestroyMenu(mode_menu);
+    }
     PostMessageW(hwnd, WM_NULL, 0, 0);
     if cmd != 0 {
         apply_command(hwnd, rt, cmd as u32);
@@ -1002,6 +1138,15 @@ pub unsafe fn apply_command(hwnd: HWND, rt: &Arc<Runtime>, cmd: u32) {
         }
         103 => {
             rt.ctrl.ui_stop();
+            tick(hwnd, rt);
+        }
+        140 | 141 | 142 => {
+            let mode = match cmd {
+                140 => PlaybackMode::Single,
+                141 => PlaybackMode::Loop,
+                _ => PlaybackMode::AutoNext,
+            };
+            rt.ctrl.set_playback_mode(mode);
             tick(hwnd, rt);
         }
         110 | 112 => {
@@ -1485,6 +1630,16 @@ unsafe fn handle_lbutton_down(hwnd: HWND, rt: &Arc<Runtime>, x: i32, y: i32) {
             open_rename_dialog(hwnd, rt);
             return;
         }
+        HitId::ModeSingle | HitId::ModeLoop | HitId::ModeAutoNext => {
+            let mode = match hit {
+                HitId::ModeSingle => PlaybackMode::Single,
+                HitId::ModeLoop => PlaybackMode::Loop,
+                _ => PlaybackMode::AutoNext,
+            };
+            drop(ui);
+            rt.ctrl.set_playback_mode(mode);
+            tick(hwnd, rt);
+        }
         HitId::Progress => {
             if seekable(&snap) {
                 let ratio = ratio_in(&l.progress_track, x);
@@ -1548,7 +1703,39 @@ unsafe fn on_lbutton_up(hwnd: HWND, rt: &Arc<Runtime>) {
     }
 }
 
-unsafe fn on_keydown(hwnd: HWND, rt: &Arc<Runtime>, vk: usize) {
+/// 当前键盘焦点是否落在可编辑控件（输入框/组合框）内：用于避免空格键被误当作播放/暂停快捷键。
+unsafe fn focus_is_editable() -> bool {
+    let focus = GetFocus();
+    if focus.is_null() {
+        return false;
+    }
+    let mut buf = [0u16; 64];
+    let n = GetClassNameW(focus, buf.as_mut_ptr(), buf.len() as i32);
+    if n <= 0 {
+        return false;
+    }
+    let cls = String::from_utf16_lossy(&buf[..n as usize]);
+    let c = cls.to_ascii_lowercase();
+    c == "edit" || c == "richedit20w" || c == "richedit50w" || c == "combobox" || c == "comboboxex32"
+}
+
+/// 空格键切换播放/暂停：仅在视频会话进行中生效；按住不放的自动重复、以及焦点位于可编辑区域时一律忽略。
+/// 重命名对话框打开时主窗口被禁用且拥有独立的模态消息循环，空格输入天然只进入其编辑框。
+unsafe fn space_toggle_playback(rt: &Arc<Runtime>, lparam: LPARAM) {
+    if (lparam >> 30) & 1 != 0 {
+        return;
+    }
+    if focus_is_editable() {
+        return;
+    }
+    let snap = rt.ctrl.snapshot();
+    if !matches!(snap.phase, Phase::Playing | Phase::Buffering | Phase::Paused) {
+        return;
+    }
+    rt.ctrl.ui_play_pause();
+}
+
+unsafe fn on_keydown(hwnd: HWND, rt: &Arc<Runtime>, vk: usize, lparam: LPARAM) {
     let key = vk as u16;
     if key == VK_F11 {
         let mut ui = rt.ui.lock().unwrap();
@@ -1559,7 +1746,7 @@ unsafe fn on_keydown(hwnd: HWND, rt: &Arc<Runtime>, vk: usize) {
             exit_fullscreen_locked(hwnd, &mut ui);
         }
     } else if key == VK_SPACE {
-        rt.ctrl.ui_play_pause();
+        space_toggle_playback(rt, lparam);
     }
 }
 
@@ -1624,7 +1811,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
             0
         }
         WM_KEYDOWN => {
-            on_keydown(hwnd, rt, wparam);
+            on_keydown(hwnd, rt, wparam, lparam);
             0
         }
         WM_GETMINMAXINFO => {
@@ -1732,6 +1919,7 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
     };
     let main = main_hwnd();
     match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
         WM_ERASEBKGND => 1,
         WM_PAINT => {
             if rt.ui.try_lock().is_err() {
@@ -1791,6 +1979,66 @@ unsafe extern "system" fn overlay_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, 
             let hand = rt.ui.try_lock().map(|u| u.hover != HitId::None).unwrap_or(false);
             let cur = LoadCursorW(std::ptr::null_mut(), if hand { IDC_HAND } else { IDC_ARROW });
             SetCursor(cur);
+            1
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+/// 暂停态中央按钮覆盖层：把鼠标移动/点击转回主窗口，点击中央圆形按钮即恢复播放。
+unsafe extern "system" fn pause_wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    let Some(rt) = GLOBAL.get() else {
+        return DefWindowProcW(hwnd, msg, wparam, lparam);
+    };
+    let main = main_hwnd();
+    let hit_at = |x: i32, y: i32| -> bool {
+        let mut cr: RECT = std::mem::zeroed();
+        GetClientRect(hwnd, &mut cr);
+        crate::ui_paint::pause_in_button(cr.right - cr.left, cr.bottom - cr.top, x, y)
+    };
+    let forward_to_main = |x: i32, y: i32, down: bool| {
+        if main.is_null() {
+            return;
+        }
+        let mut pt = POINT { x, y };
+        ClientToScreen(hwnd, &mut pt);
+        ScreenToClient(main, &mut pt);
+        if down {
+            handle_lbutton_down(main, rt, pt.x, pt.y);
+        } else {
+            handle_mouse_move(main, rt, pt.x, pt.y);
+        }
+    };
+    match msg {
+        WM_MOUSEACTIVATE => MA_NOACTIVATE as LRESULT,
+        WM_ERASEBKGND => 1,
+        WM_PAINT => {
+            // 分层窗口内容由 UpdateLayeredWindow 直接提交；必须校验更新区，否则会反复收到 WM_PAINT 空转。
+            let _ = ValidateRect(hwnd, std::ptr::null());
+            0
+        }
+        WM_MOUSEMOVE => {
+            let (x, y) = lparam_xy(lparam);
+            cursor_for_hit(if hit_at(x, y) { HitId::Play } else { HitId::None });
+            forward_to_main(x, y, false);
+            0
+        }
+        WM_LBUTTONDOWN => {
+            let (x, y) = lparam_xy(lparam);
+            if hit_at(x, y) {
+                cursor_for_hit(HitId::None);
+                rt.ctrl.ui_play_pause();
+            } else {
+                forward_to_main(x, y, true);
+            }
+            0
+        }
+        WM_LBUTTONUP => 0,
+        WM_SETCURSOR => {
+            let mut pt: POINT = std::mem::zeroed();
+            GetCursorPos(&mut pt);
+            ScreenToClient(hwnd, &mut pt);
+            cursor_for_hit(if hit_at(pt.x, pt.y) { HitId::Play } else { HitId::None });
             1
         }
         _ => DefWindowProcW(hwnd, msg, wparam, lparam),

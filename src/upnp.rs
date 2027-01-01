@@ -196,6 +196,9 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 }
 
 fn handle_connection(mut stream: TcpStream, client_ip: String, ctrl: &Arc<Controller>) {
+    // 监听套接字为非阻塞；Windows 上 accept 出的连接会继承该属性，若不切回阻塞模式，
+    // 请求数据尚未到达时 read 会立即返回 WouldBlock 并直接断连（客户端表现为 10053）。
+    let _ = stream.set_nonblocking(false);
     let req = match read_request(&mut stream) {
         Some(r) => r,
         None => return,

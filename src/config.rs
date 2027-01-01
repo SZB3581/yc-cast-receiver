@@ -5,6 +5,52 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 
+/// 播放结束后的行为模式（可在托盘菜单或主界面侧栏切换，立即持久化）。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum PlaybackMode {
+    /// 仅播放当前投屏视频：播完直接进入 Ended 并自动收起至托盘。
+    Single,
+    /// 循环播放当前投屏视频：播完用当前 URI 重新播放。
+    Loop,
+    /// 自动播放下一个视频（当前模式）：优先播放控制端预置的下一 URI，没有下一项时收起至托盘。
+    AutoNext,
+}
+
+impl PlaybackMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PlaybackMode::Single => "single",
+            PlaybackMode::Loop => "loop",
+            PlaybackMode::AutoNext => "auto_next",
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            PlaybackMode::Single => "仅播放当前投屏视频",
+            PlaybackMode::Loop => "循环播放当前投屏视频",
+            PlaybackMode::AutoNext => "自动播放下一个视频（当前模式）",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            PlaybackMode::Single => "仅播放当前",
+            PlaybackMode::Loop => "循环当前视频",
+            PlaybackMode::AutoNext => "自动下一个",
+        }
+    }
+
+    pub fn from_str_lossy(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "single" => Some(PlaybackMode::Single),
+            "loop" => Some(PlaybackMode::Loop),
+            "auto_next" | "autonext" => Some(PlaybackMode::AutoNext),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct Config {
     /// 手机投屏列表中显示的设备名称（1–24 个字符，可在界面或配置文件中修改）。
@@ -35,6 +81,8 @@ pub struct Config {
     pub mute: bool,
     /// 手机把 127.0.0.1/localhost 媒体地址发给电脑时，是否改写为手机的局域网 IP。
     pub rewrite_loopback_url: bool,
+    /// 播放结束后的模式（默认「仅播放当前投屏视频」，播完自动收起至托盘待机）。
+    pub playback_mode: PlaybackMode,
 }
 
 impl Default for Config {
@@ -54,6 +102,7 @@ impl Default for Config {
             volume: 80,
             mute: false,
             rewrite_loopback_url: true,
+            playback_mode: PlaybackMode::Single,
         }
     }
 }
@@ -110,7 +159,8 @@ impl Config {
             "auto_start": self.auto_start,
             "volume": self.volume,
             "mute": self.mute,
-            "rewrite_loopback_url": self.rewrite_loopback_url
+            "rewrite_loopback_url": self.rewrite_loopback_url,
+            "playback_mode": self.playback_mode.as_str()
         });
         let text = serde_json::to_string_pretty(&v).unwrap_or_else(|_| "{}".into()) + "\n";
         let tmp = path.with_extension("json.tmp");
@@ -180,6 +230,12 @@ fn apply_value(cfg: &mut Config, v: &Value) {
     if let Some(x) = v.get("rewrite_loopback_url").and_then(Value::as_bool) {
         cfg.rewrite_loopback_url = x;
     }
+    if let Some(x) = v.get("playback_mode").and_then(Value::as_str) {
+        match PlaybackMode::from_str_lossy(x) {
+            Some(m) => cfg.playback_mode = m,
+            None => crate::logging::warn(&format!("配置中的 playback_mode 无效（{}），已沿用原值", x)),
+        }
+    }
 }
 
 /// 数据目录：%APPDATA%\YCCastReceiver（可用 --config-dir 覆盖，便于测试/绿色运行）。
@@ -242,5 +298,28 @@ mod tests {
         assert_eq!(cfg.volume, 100);
         assert_eq!(cfg.stall_timeout_secs, 4);
         assert_eq!(cfg.reconnect_max_attempts, 20);
+    }
+
+    #[test]
+    fn defaults_are_autostart_and_single_mode() {
+        let cfg = Config::default();
+        assert!(cfg.auto_start, "默认应开机自启");
+        assert_eq!(cfg.playback_mode, PlaybackMode::Single, "默认应仅播放当前投屏视频");
+        // 旧配置缺失 playback_mode 字段时沿用默认（仅播放当前）
+        let mut migrated = Config::default();
+        apply_value(&mut migrated, &json!({"device_name": "旧配置"}));
+        assert_eq!(migrated.playback_mode, PlaybackMode::Single);
+        assert!(migrated.auto_start);
+        // 显式配置值仍可覆盖
+        apply_value(&mut migrated, &json!({"auto_start": false}));
+        assert!(!migrated.auto_start);
+        apply_value(&mut migrated, &json!({"playback_mode": "loop"}));
+        assert_eq!(migrated.playback_mode, PlaybackMode::Loop);
+        apply_value(&mut migrated, &json!({"playback_mode": "auto_next"}));
+        assert_eq!(migrated.playback_mode, PlaybackMode::AutoNext);
+        apply_value(&mut migrated, &json!({"playback_mode": "single"}));
+        assert_eq!(migrated.playback_mode, PlaybackMode::Single);
+        apply_value(&mut migrated, &json!({"playback_mode": "unknown"}));
+        assert_eq!(migrated.playback_mode, PlaybackMode::Single);
     }
 }

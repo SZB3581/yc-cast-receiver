@@ -1,7 +1,7 @@
 """生成 docs/screenshots 的 idle.png / playing.png（仅标准库 + ctypes）。"""
 import ctypes, ctypes.wintypes as wt, http.server, os, socketserver, subprocess, sys, threading, time
 
-ctypes.windll.shcore.SetProcessDpiAwareness(2)
+ctypes.windll.user32.SetProcessDPIAware()
 
 REPO = r"C:\Users\chao\WorkBuddy\2026-12-25-22-45-58\yc-cast-receiver"
 EXE = os.path.join(REPO, "target", "release", "YCCastReceiver.exe")
@@ -11,7 +11,7 @@ HTTP_PORT = 18080
 """用 PrintWindow 抓取 YCCastReceiver 主窗口并保存 PNG（仅标准库 + ctypes）。"""
 import ctypes, ctypes.wintypes as wt, struct, zlib, sys
 
-ctypes.windll.shcore.SetProcessDpiAwareness(2)
+ctypes.windll.user32.SetProcessDPIAware()
 u = ctypes.windll.user32
 g = ctypes.windll.gdi32
 u.FindWindowW.argtypes = [wt.LPCWSTR, wt.LPCWSTR]; u.FindWindowW.restype = wt.HWND
